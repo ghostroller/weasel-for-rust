@@ -10,7 +10,7 @@ use crate::sta::{Alive, Sta, guard};
 use crate::ui::{CandidateUi, UiEvent};
 use std::cell::{Cell, RefCell};
 use std::rc::Weak;
-use weasel_ipc::{Context, INLINE_PREEDIT_CAPABLE, KeyEvent, Request, Status};
+use weasel_ipc::{CandidateGrid, Context, GridAction, INLINE_PREEDIT_CAPABLE, KeyEvent, Request, Status};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_SELECT};
 use windows::Win32::UI::TextServices::*;
@@ -37,7 +37,10 @@ pub struct Candidates {
     /// Orders that came in while the window was busy with another one.
     hide_later: Cell<bool>,
     destroy_later: Cell<Option<bool>>,
-    events: RefCell<Vec<UiEvent>>,
+    /// The server can be ahead of the display while an edit or layout is pending.
+    pub(crate) grid: Cell<Option<CandidateGrid>>,
+    away: Cell<bool>,
+    events: RefCell<Vec<(Option<u32>, UiEvent)>>,
 }
 
 impl Candidates {
@@ -55,6 +58,8 @@ impl Candidates {
             position_tested: Cell::new(false),
             hide_later: Cell::new(false),
             destroy_later: Cell::new(None),
+            grid: Cell::new(None),
+            away: Cell::new(false),
             events: RefCell::default(),
         }
     }
@@ -82,6 +87,12 @@ impl Candidates {
     pub fn is_ours_to_show(&self) -> bool {
         self.ours.get()
     }
+    pub fn before_key_down(&self) {
+        self.away.set(false);
+        // Short menus and old servers do not have a token at all. A posted
+        // click must never be applied to a new menu at the same index.
+        self.events.borrow_mut().clear();
+    }
     pub fn is_reposition(&self) -> bool {
         self.look(|ui| ui.is_reposition()).unwrap_or(false)
     }
@@ -91,17 +102,26 @@ impl Candidates {
     }
 
     pub fn hide(&self) {
+        self.events.borrow_mut().clear();
         if self.with(|ui| ui.hide()).is_none() {
             self.hide_later.set(true);
         }
     }
     /// The user came back to the document the candidates belong to.
     pub fn show_again(&self) {
+        self.away.set(false);
         if self.started.get() && self.ours.get() {
-            self.with(|ui| ui.show());
+            self.with(|ui| {
+                if ui.ctx().cinfo.grid == self.grid.get() {
+                    ui.show();
+                }
+            });
         }
     }
     pub fn destroy(&self, full: bool) {
+        self.events.borrow_mut().clear();
+        self.grid.set(None);
+        self.away.set(false);
         if full {
             self.warmed_up.set(false);
             drop(self.home.take());
@@ -205,6 +225,13 @@ impl Service {
         let c = &self.candidates;
         c.with(|ui| {
             let style = ui.style_mut();
+            // The same composition can expand into horizontal rows, then
+            // return to upright text without a second BeginUIElement.
+            {
+                let latest = self.style.borrow();
+                style.layout_type = latest.layout_type;
+                style.client_caps = latest.client_caps;
+            }
             if style.inline_preedit {
                 style.client_caps |= INLINE_PREEDIT_CAPABLE;
             } else {
@@ -218,7 +245,7 @@ impl Service {
             // the application reads the new list from `Element` during this call
             let _ = unsafe { m.UpdateUIElement(id) };
         }
-        if status.composing && c.ours.get() && c.started.get() {
+        if status.composing && c.ours.get() && c.started.get() && !c.away.get() {
             c.with(|ui| ui.show());
         } else {
             c.hide();
@@ -249,19 +276,43 @@ impl Service {
     /// Called from inside the candidate window's own message handler. Acting on it could
     /// destroy that window, so it has to wait until the handler is done.
     fn queue_ui_event(&self, e: UiEvent) {
+        // Bind the event to what was actually displayed, not to whichever
+        // screen may be current when the posted message eventually arrives.
+        let Some(token) = self.candidates.look(|ui| ui.ctx().cinfo.grid.map(|g| g.token)) else { return };
+        if token.is_none() && (self.candidates.has_pending() || self.link.has_answer()) {
+            return;
+        }
         {
             let mut events = self.candidates.events.borrow_mut();
             match events.last_mut() {
-                Some(last) if last.hover.is_some() && e.hover.is_some() => *last = e,
-                _ => events.push(e),
+                Some(last) if last.1.hover.is_some() && e.hover.is_some() => *last = (token, e),
+                _ => events.push((token, e)),
             }
         }
         self.post_work();
     }
 
     pub(crate) fn handle_ui_events(&self) {
-        for e in self.candidates.events.take() {
-            if let Some(i) = e.select {
+        let c = &self.candidates;
+        for (token, e) in c.events.take() {
+            if !c.started.get() || !c.ours.get() || c.away.get() || c.grid.get().map(|g| g.token) != token {
+                continue;
+            }
+            if let Some(token) = token {
+                let action = if let Some(i) = e.select {
+                    GridAction::Select(i as u32)
+                } else if let Some(i) = e.hover {
+                    if c.highlighted() == i {
+                        continue;
+                    }
+                    GridAction::Highlight(i as u32)
+                } else if let Some(next) = e.next_page.or(e.scroll_next) {
+                    GridAction::Page { backward: !next }
+                } else {
+                    continue;
+                };
+                self.ask_and_receive(Request::Grid { token, action });
+            } else if let Some(i) = e.select {
                 self.select_candidate(i);
             } else if let Some(i) = e.hover {
                 if self.candidates.highlighted() != i {
@@ -272,6 +323,19 @@ impl Service {
             } else if let Some(next) = e.next_page {
                 self.ask_and_receive(Request::ChangePage { backward: !next });
             }
+        }
+    }
+
+    /// The same thread can move to another document without losing key focus.
+    /// Keep the input, but leave the expanded list behind with the old document.
+    pub(crate) fn leave_document(&self) {
+        let c = &self.candidates;
+        c.away.set(true);
+        c.hide();
+        if let Some(grid) = c.grid.get().filter(|g| g.expanded) {
+            c.pending.take();
+            c.grid.set(None);
+            self.ask_and_receive(Request::Grid { token: grid.token, action: GridAction::Collapse });
         }
     }
 

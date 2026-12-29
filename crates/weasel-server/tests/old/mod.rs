@@ -246,6 +246,7 @@ fn candidates_of(text: &[u16]) -> CandidateInfo {
     let mut a = Archive::new(text);
     a.object("candidates");
     CandidateInfo {
+        grid: None,
         current_page: a.number(),
         total_pages: a.number(),
         highlighted: a.number(),

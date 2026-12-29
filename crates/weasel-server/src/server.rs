@@ -112,9 +112,10 @@ pub trait Desk {
 struct Client {
     conn: ConnId,
     session: Session,
+    grid: crate::grid::Grid,
     style: UIStyle,
-    /// The client has got `style`.
-    synced: bool,
+    /// Layout and vertical alignment last sent to the client.
+    synced: Option<(LayoutType, bool)>,
     /// As of the last answer.
     ascii_mode: bool,
     last_used: Instant,
@@ -173,6 +174,8 @@ pub struct Server {
     weasel: Config,
     app_options: AppOptions,
     base_style: UIStyle,
+    expand_on_page: bool,
+    expanded_horizontal: bool,
     looks: HashMap<String, Look>,
     dark: bool,
     global_ascii: bool,
@@ -223,6 +226,8 @@ impl Server {
             weasel: Config::default(),
             app_options: AppOptions::new(),
             base_style: UIStyle::default(),
+            expand_on_page: false,
+            expanded_horizontal: true,
             looks: HashMap::new(),
             dark: false,
             global_ascii: false,
@@ -330,6 +335,8 @@ impl Server {
     /// Works on the style of the last session, as in the original: a number that weasel.yaml
     /// does not mention keeps what that session's schema had set.
     fn load_base_style(&mut self) {
+        self.expand_on_page = self.weasel.get_bool("style/expand_on_page").unwrap_or(false);
+        self.expanded_horizontal = self.weasel.get_bool("style/expanded_horizontal").unwrap_or(true);
         weasel_style::load_ui_style(&self.weasel, &mut self.style, true, None);
         if self.dark
             && let Some(name) = self.weasel.get_string("style/color_scheme_dark")
@@ -355,7 +362,7 @@ impl Server {
             self.update_inline_preedit_status(id);
             if let Some(c) = self.clients.get_mut(&id) {
                 c.ascii_mode = c.engine().get_option(sym!("ascii_mode"));
-                c.synced = false;
+                c.synced = None;
             }
         }
         // The original takes an empty style when no program has the focus: tips without colors
@@ -433,8 +440,9 @@ impl Server {
         self.clients.insert(id, Client {
             conn,
             session,
+            grid: Default::default(),
             style: self.base_style.clone(),
-            synced: false,
+            synced: None,
             ascii_mode: false,
             last_used: Instant::now(),
             schema: (std::ptr::null(), WString::new()),
@@ -499,6 +507,7 @@ impl Server {
         self.style = look.style.clone();
         self.style_is_new = true;
         c.style = look.style.clone();
+        c.grid.configure(&c.session, &c.style, self.expand_on_page, self.expanded_horizontal);
     }
 
     /// Port of `_LoadAppInlinePreeditSet`: the program's setting, else the schema's, else the
@@ -556,7 +565,7 @@ impl Server {
             c.session.set_text_before(before);
         }
         let types_ascii = c.engine().get_option(sym!("ascii_mode"));
-        let handled = c.session.process_key(key::KeyEvent::new(k.keycode, modifier));
+        let handled = c.grid.process(&c.session, key::KeyEvent::new(k.keycode, modifier), k.mask);
         // no words are needed in ASCII mode, but the key that begins or ends it counts
         c.unprepared |= !(types_ascii && c.engine().get_option(sym!("ascii_mode")));
         if !handled && modifier & key::RELEASE == 0 {
@@ -578,7 +587,9 @@ impl Server {
 
     fn edit(&mut self, id: u32, f: impl FnOnce(&Session)) -> Response {
         let Some(c) = self.clients.get_mut(&id) else { return Response::default() };
+        // Commit the highlighted candidate before folding could move it.
         f(&c.session);
+        c.grid.reset(&c.session);
         c.unprepared = true;
         self.update_ui(id);
         self.activate(id);
@@ -589,7 +600,22 @@ impl Server {
     /// service then presses a key without meaning to fetch the result; ours takes it from here.
     fn pick(&mut self, id: u32, f: impl FnOnce(&Session) -> bool) -> Response {
         let Some(c) = self.clients.get_mut(&id) else { return Response::default() };
+        c.grid.reset(&c.session);
         let done = f(&c.session);
+        self.picked(id, done)
+    }
+
+    fn grid_action(&mut self, id: u32, token: u32, action: GridAction) -> Response {
+        let Some(c) = self.clients.get_mut(&id) else { return Response::default() };
+        if !self.expand_on_page || !matches!(c.style.layout_type, LayoutType::Horizontal | LayoutType::VerticalText) {
+            return Response::default();
+        }
+        let done = c.grid.action(&c.session, token, action);
+        self.picked(id, done)
+    }
+
+    fn picked(&mut self, id: u32, done: bool) -> Response {
+        let Some(c) = self.clients.get_mut(&id) else { return Response::default() };
         c.unprepared = true;
         let mut answer = self.respond(id);
         self.update_ui(id);
@@ -608,8 +634,9 @@ impl Server {
     /// `id` has lost the focus. Somebody else may have got it already.
     fn focus_out(&mut self, id: u32) {
         self.desk.hide_tip();
-        if let Some(c) = self.clients.get(&id) {
+        if let Some(c) = self.clients.get_mut(&id) {
             c.session.set_text_before(None);
+            c.grid.reset(&c.session);
         }
         self.active = 0;
         if !self.disabled {
@@ -707,8 +734,8 @@ impl Server {
         let ascii_mode = status.ascii_mode;
         let spread = self.global_ascii && c.ascii_mode != ascii_mode;
         c.ascii_mode = ascii_mode;
-        let view = c.session.context();
-        answer.cinfo = view.menu.as_ref().filter(|m| !m.candidates.is_empty()).map(answer::candidate_info);
+        let (view, grid) = c.grid.view(&c.session);
+        answer.cinfo = view.menu.as_ref().filter(|m| !m.candidates.is_empty()).map(|m| answer::candidate_info(m, grid));
         if self.mark
             && let (Some(info), Some(env)) = (&mut answer.cinfo, &self.env)
         {
@@ -719,9 +746,20 @@ impl Server {
         }
         answer.status = Some(status);
         answer.inline_preedit = c.style.inline_preedit;
-        if !c.synced {
-            answer.style = Some(Box::new(c.style.clone()));
-            c.synced = true;
+        let layout = if self.expanded_horizontal && grid.is_some_and(|g| g.expanded) {
+            LayoutType::Horizontal
+        } else {
+            c.style.layout_type
+        };
+        let aligned = c.grid.aligned_vertical();
+        if c.synced != Some((layout, aligned)) {
+            // Keep panel-only flags out of the cached schema look and notification tips.
+            let mut style = UIStyle { layout_type: layout, ..c.style.clone() };
+            if aligned {
+                style.client_caps |= ALIGNED_VERTICAL_GRID;
+            }
+            answer.style = Some(Box::new(style));
+            c.synced = Some((layout, aligned));
         }
         if spread {
             for (_, c) in self.clients.iter_mut().filter(|c| *c.0 != id) {
@@ -779,7 +817,7 @@ impl Server {
         if schema.id == self.last_schema_id {
             return;
         }
-        c.synced = false;
+        c.synced = None;
         self.last_schema_id = schema.id.clone();
         if schema.id == ".default" {
             return; // the schema menu
@@ -951,6 +989,7 @@ impl Server {
                 self.pick(id, |s| s.highlight_candidate_on_current_page(i as usize))
             }
             Request::ChangePage { backward } => self.pick(id, |s| s.change_page(backward)),
+            Request::Grid { token, action } => self.grid_action(id, token, action),
             Request::SetOption { name, value } => {
                 self.set_option(id, &name, value);
                 self.state(id)

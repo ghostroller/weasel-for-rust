@@ -14,6 +14,7 @@ mod calls;
 mod app;
 mod desk;
 mod errors;
+mod grid;
 pub mod days;
 pub mod leftovers;
 pub mod log;

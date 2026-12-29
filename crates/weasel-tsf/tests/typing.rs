@@ -640,6 +640,57 @@ fn the_mouse_chooses_hovers_and_turns_pages() {
 }
 
 #[test]
+fn a_queued_click_cannot_select_from_the_next_short_list() {
+    let h = Host::new();
+    h.keys("n");
+    h.window.deliver(UiEvent { select: Some(2), ..Default::default() });
+    h.keys("i");
+    pump();
+    assert_eq!(h.window.preedit(), "ni");
+    assert_eq!(h.text(), "");
+    h.window.mouse(UiEvent { select: Some(2), ..Default::default() });
+    assert_eq!(h.text(), candidate("ni", 0, 2));
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn grid_mouse_events_belong_to_the_displayed_list() {
+    use weasel_ipc::{GRID_CAPABLE, GridAction, ROW_PAGING_CAPABLE};
+    let h = Host::with(|s| s.shared.grid_token.store(10, Relaxed));
+    let server = &h.server.shared;
+    let event = UiEvent::default();
+    h.keys("n");
+    assert!(h.press(VK_NEXT));
+    let caps = GRID_CAPABLE | ROW_PAGING_CAPABLE;
+    for mask in [caps, caps | engine::RELEASE] {
+        assert!(server.requests().iter().any(|r| matches!(r,
+            Request::ProcessKeyEvent(k) if k.keycode == 0xff56 && k.mask == mask
+        )));
+    }
+    h.window.mouse(UiEvent { scroll_next: Some(true), ..event });
+    h.window.mouse(UiEvent { next_page: Some(false), ..event });
+    for backward in [false, true] {
+        assert!(server.requests().contains(&Request::Grid { token: 10, action: GridAction::Page { backward } }));
+    }
+    // The next key updates the window before the previous click is dispatched.
+    h.window.deliver(UiEvent { select: Some(3), ..event });
+    server.grid_token.store(11, Relaxed);
+    h.keys("i");
+    pump();
+    assert_eq!(h.window.preedit(), "ni");
+    // Both the button press and the release can precede the redraw.
+    // Moving the highlight to another row keeps the same visible list.
+    h.window.deliver(UiEvent { hover: Some(4), ..event });
+    h.window.deliver(UiEvent { select: Some(4), ..event });
+    pump();
+    assert_eq!(h.text(), candidate("ni", 0, 4));
+    for action in [GridAction::Highlight(4), GridAction::Select(4)] {
+        assert!(server.requests().contains(&Request::Grid { token: 11, action }));
+    }
+    h.assert_idle();
+}
+
+#[test]
 fn a_silent_server_is_asked_through_the_select_key() {
     let h = Host::with(|s| s.shared.silent_select.store(true, Relaxed));
     h.keys("ni");

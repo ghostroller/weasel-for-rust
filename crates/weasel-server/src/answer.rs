@@ -35,7 +35,7 @@ fn text(s: &str) -> Text {
     Text::new(utf16(s))
 }
 
-pub fn candidate_info(menu: &MenuView) -> CandidateInfo {
+pub fn candidate_info(menu: &MenuView, grid: Option<CandidateGrid>) -> CandidateInfo {
     let n = menu.candidates.len();
     let (labels, keys) = (menu.select_labels(), menu.select_keys().as_bytes());
     let label = |i: usize| -> Text {
@@ -48,6 +48,7 @@ pub fn candidate_info(menu: &MenuView) -> CandidateInfo {
         }
     };
     let mut info = CandidateInfo {
+        grid,
         current_page: menu.page_no as i32,
         is_last_page: menu.is_last_page,
         // unknown: the engine produces candidates only as far as somebody looks
@@ -57,10 +58,11 @@ pub fn candidate_info(menu: &MenuView) -> CandidateInfo {
         comments: Vec::with_capacity(n),
         labels: Vec::with_capacity(n),
     };
+    let row = grid.map_or(0..n, |g| g.row(menu.highlighted, n));
     for (i, c) in menu.candidates.iter().enumerate() {
         info.candies.push(c.with_text(text));
         info.comments.push(text(&c.comment()));
-        info.labels.push(label(i));
+        info.labels.push(if row.contains(&i) { label(i - row.start) } else { Text::default() });
     }
     info
 }
@@ -100,7 +102,12 @@ fn append_candidates(out: &mut WString, info: Option<&CandidateInfo>, style: &UI
     let push = |out: &mut WString, s: &str| out.extend(s.encode_utf16());
     push(out, "  [");
     let mark: &[u16] = if style.mark_text.is_empty() { &[b'*' as u16] } else { &style.mark_text };
-    for i in 0..info.map_or(0, |c| c.candies.len()) {
+    // Expanding the floating panel must not copy the grid into the document.
+    let row = info.map_or(0..0, |c| {
+        let n = c.candies.len();
+        c.grid.map_or(0..n, |g| g.row(c.highlighted as usize, n))
+    });
+    for i in row {
         let Some(c) = info else { break };
         push(out, " ");
         if i as i32 == c.highlighted {
@@ -216,6 +223,19 @@ mod tests {
         style.comment_font_point = 0;
         style.mark_text = w("▶");
         assert_eq!(from_w(&preedit(&v, Some(&page()), &style).str), "nihao  [ 你好  ▶拟\\好  ]");
+    }
+
+    #[test]
+    fn preview_all_follows_the_numbered_row() {
+        let style = UIStyle { preedit_type: PreeditType::PreviewAll, label_font_point: 12, ..Default::default() };
+        let mut info = page();
+        info.grid = Some(CandidateGrid { first_row: 2, columns: 2, expanded: true, token: 1 });
+        info.candies.push(text("你"));
+        info.comments.push(Text::default());
+        info.labels = vec![Text::default(), Text::default(), text("1")];
+        info.highlighted = 2;
+        let out = preedit(&view("ni", 0, 2, 2), Some(&info), &style);
+        assert_eq!(from_w(&out.str), "ni  [ *1.你  ]");
     }
 
     #[test]

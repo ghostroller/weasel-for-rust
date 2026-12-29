@@ -6,7 +6,7 @@
 use crate::service::Service;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
-use weasel_ipc::{Client, Context, KeyEvent, Request, Response, WString};
+use weasel_ipc::{Client, Context, GRID_CAPABLE, KeyEvent, ROW_PAGING_CAPABLE, Request, Response, WString};
 use windows::Win32::UI::TextServices::ITfContext;
 
 /// A server that needs this long to answer or to refuse is hung or overloaded. Leave the
@@ -124,6 +124,7 @@ impl Service {
     fn forget_engine_state(&self) {
         self.status.borrow_mut().composing = false;
         self.link.waiting.take();
+        self.candidates.grid.set(None);
     }
 
     /// Sends a key, with the text before the caret if a word may begin. `None`: there is no server,
@@ -135,6 +136,15 @@ impl Service {
             }
             // read again for a second try: the server has forgotten that a word was begun
             let before = context.and_then(|c| self.text_before(c, key));
+            // First key: the server can offer the arrow with the initial page.
+            // Until BeginUIElement has granted us the UI, never expand for a
+            // program that may be rendering its own candidate list.
+            let mut key = key;
+            if cfg!(feature = "ui") && self.candidates.is_ours_to_show()
+                && (self.candidates.is_started() || !self.status.borrow().composing)
+            {
+                key.mask |= GRID_CAPABLE | ROW_PAGING_CAPABLE;
+            }
             let begin = Instant::now();
             let answer = self.link.client.borrow_mut().process_key_event_after(key, before);
             match answer {
@@ -187,6 +197,7 @@ impl Service {
             w.commit.extend_from_slice(&c);
         }
         if had_status {
+            self.candidates.grid.set(context.cinfo.grid);
             w.context = context;
             w.inline_preedit = inline_preedit;
             w.fresh = true;

@@ -183,6 +183,104 @@ fn selector_with_a_vertical_list() {
 }
 
 #[test]
+fn grid_shows_a_contiguous_window_and_reads_one_ahead() {
+    let k = Keyboard::new(EXPRESS, &[]);
+    let s = &k.session;
+    k.types("ni");
+    let menu = s.menu_id().unwrap();
+    let prepared = || menu.upgrade().unwrap().candidate_count();
+    assert_eq!(k.page(), "[你] 尼 泥");
+    assert_eq!(prepared(), 3);
+    assert!(s.has_candidate(3));
+    assert_eq!(prepared(), 4);
+    let first = s.context_for_grid(0, 4).menu.unwrap();
+    assert_eq!((first.page_size, first.highlighted, first.is_last_page), (3, 0, false));
+    assert_eq!(first.candidates.len(), 4);
+    assert_eq!(prepared(), 5);
+
+    assert!(s.highlight_candidate(4));
+    assert!(menu.ptr_eq(&s.menu_id().unwrap()));
+    assert!(s.grid_menu(0, 4).is_none(), "the highlight is no longer in this window");
+    let next = s.context_for_grid(1, 4);
+    let second = next.menu.unwrap();
+    assert_eq!((second.page_size, second.highlighted, second.is_last_page), (3, 3, false));
+    assert_eq!(next.commit_text_preview, "逆");
+    let text: String = second.candidates.iter().map(|c| c.text().to_string()).collect();
+    assert_eq!(text, "尼泥拟逆");
+    assert!(!s.highlight_candidate(6), "an absent candidate must not move the highlight");
+    assert!(s.highlight_candidate(5));
+    let last = s.grid_menu(5, 2).unwrap();
+    assert_eq!((last.highlighted, last.candidates.len(), last.is_last_page), (0, 1, true));
+    assert_eq!(last.candidates[0].text(), "腻");
+    assert!(!s.has_candidate(6));
+    assert!(s.grid_menu(6, 1).is_none());
+    assert!(s.grid_menu(2, 1).is_none());
+    assert!(s.grid_menu(3, 0).is_none());
+    assert!(s.grid_menu(3, usize::MAX).is_none());
+    assert!(s.select_candidate(4));
+    assert_eq!(s.take_commit().as_deref(), Some("逆"));
+    assert!(s.menu_id().is_none());
+    k.types("ni");
+    assert!(!menu.ptr_eq(&s.menu_id().unwrap()));
+}
+
+#[test]
+fn grid_respects_bindings_and_numbered_row() {
+    let bindings = "
+- {when: paging, accept: bracketleft, send: Page_Up}
+- {when: has_menu, accept: bracketright, send: Page_Down}
+- {when: has_menu, accept: Control+j, send_sequence: '{Page_Down}2'}
+";
+    let k = Keyboard::new(EXPRESS, &[("key_binder/bindings", bindings), ("selector/bindings", "{Tab: next_page}")]);
+    let s = &k.session;
+    let press = |name, row| s.process_key_with_paging(KeyEvent::parse(name).unwrap(), row);
+    assert_eq!(press("Page_Down", None), (false, None));
+    k.types("ni");
+    for key in ["Page_Down", "KP_Page_Down", "]", "Tab"] {
+        assert_eq!(press(key, None), (true, Some(false)));
+        assert_eq!(k.page(), "[你] 尼 泥", "the front end will turn the page");
+    }
+    s.set_paging(true);
+    assert!(s.highlight_candidate(3));
+    let row = Some((2, 2));
+    for key in ["Page_Up", "KP_Page_Up", "["] {
+        assert_eq!(press(key, row), (true, Some(true)));
+    }
+    for key in ["3", "KP_3", "0"] {
+        assert_eq!(press(key, row), (true, None));
+        assert_eq!(s.take_commit(), None, "a selection key cannot cross into another row");
+    }
+    assert_eq!(press("1", row), (true, None));
+    assert_eq!(s.take_commit().as_deref(), Some("泥"), "the numbered row straddles two schema pages");
+    k.types("ni");
+    assert!(s.highlight_candidate(4));
+    assert_eq!(press("space", Some((4, 2))), (true, None));
+    assert_eq!(s.take_commit().as_deref(), Some("逆"), "space selects the highlight");
+    k.types("ni");
+    s.set_paging(true);
+    s.set_paging(false);
+    assert_eq!(press("[", None), (false, None), "the paging binding no longer applies");
+    let _ = s.take_commit();
+    assert_eq!(k.types("ni]2"), "逆", "ordinary sessions still use the current page");
+    k.types("ni");
+    assert_eq!(press("Control+j", None), (true, None));
+    assert_eq!(s.take_commit().as_deref(), Some("逆"), "a key sequence is executed as a unit");
+}
+
+#[test]
+fn grid_alternative_keys_apply_to_the_active_row_only() {
+    let k = Keyboard::new("[selector, speller, express_editor]", &[("menu/alternative_select_keys", "1qz")]);
+    let s = &k.session;
+    k.types("ni");
+    assert!(s.highlight_candidate(1));
+    let select = |name| s.process_key_with_paging(KeyEvent::parse(name).unwrap(), Some((1, 2)));
+    assert_eq!(select("z"), (true, None));
+    assert_eq!(s.take_commit(), None);
+    assert_eq!(select("q"), (true, None));
+    assert_eq!(s.take_commit().as_deref(), Some("泥"));
+}
+
+#[test]
 fn selector_with_a_row_of_candidates() {
     let k = Keyboard::new(
         "[selector, speller, navigator, express_editor]",

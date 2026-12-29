@@ -32,7 +32,9 @@ const SCRIPTS: [&str; 4] = ["zh_hans", "zh_hant", "zh_hant_hk", "zh_hant_tw"];
 
 /// Marks the first word if the network has brought it there.
 pub fn mark_lifted(info: &mut CandidateInfo, menu: Option<&MenuView>, env: &Rc<Env>) {
-    let Some(first) = menu.filter(|m| m.page_no == 0).and_then(|m| m.candidates.first()) else { return };
+    let Some(first) = menu
+        .filter(|m| m.page_no == 0 || (info.grid.is_some() && m.page_no == 1))
+        .and_then(|m| m.candidates.first()) else { return };
     let free = info.comments.first().is_some_and(|c| c.is_empty());
     if free && env.choosers().iter().any(|c| c.borrow().is_lifted(&first.text())) {
         info.comments[0] = Text::new(utf16(LIFTED));

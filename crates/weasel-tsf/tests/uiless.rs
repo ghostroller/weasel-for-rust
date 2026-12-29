@@ -10,6 +10,7 @@ use host::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
+use weasel_ipc::{GRID_CAPABLE, ROW_PAGING_CAPABLE, Request};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::TextServices::*;
 use windows::core::*;
@@ -96,6 +97,16 @@ fn a_game_gets_the_candidates_and_we_show_no_window() {
         assert_eq!(screen.list.borrow()[0], "你好");
         assert_eq!(screen.list.borrow().len(), 5);
         assert_eq!(h.window.created.get(), 0, "no window of ours over a full-screen game");
+        h.server.shared.clear();
+        assert!(h.press(VK_NEXT));
+        let mut sent = false;
+        for request in h.server.shared.requests() {
+            if let Request::ProcessKeyEvent(key) | Request::ProcessKeyEventAfter { key, .. } = request {
+                assert_eq!(key.mask & (GRID_CAPABLE | ROW_PAGING_CAPABLE), 0, "the game owns the candidate list");
+                sent = true;
+            }
+        }
+        assert!(sent);
         h.press(VK_DOWN);
         assert_eq!(screen.selected.get(), 1);
         h.press(VK_UP);
@@ -188,6 +199,15 @@ fn our_window_comes_back_when_the_program_stops_drawing() {
     screen.events.take();
     h.keys("ni");
     assert!(h.window.shown.get(), "the same thread now has an ordinary text field");
+    #[cfg(feature = "ui")]
+    {
+        h.server.shared.clear();
+        assert!(h.press(VK_NEXT));
+        let caps = GRID_CAPABLE | ROW_PAGING_CAPABLE;
+        assert!(h.server.shared.requests().iter().any(|r| matches!(r,
+            Request::ProcessKeyEvent(k) if k.keycode == 0xff56 && k.mask == caps
+        )));
+    }
     assert_eq!(*screen.events.borrow(), [""; 0]);
     h.keys(" ");
     h.assert_idle();

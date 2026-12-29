@@ -58,8 +58,33 @@ impl Text {
     }
 }
 
+/// Present only for a panel that can expand. Once the original row scrolls
+/// out of view, the first visible row is as wide as the other grid rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CandidateGrid {
+    pub first_row: u32,
+    pub columns: u32,
+    pub expanded: bool,
+    /// Identifies the visible candidates, independent of the highlight.
+    pub token: u32,
+}
+
+impl CandidateGrid {
+    /// Display indices in a single row. Only the first row can be wider.
+    pub fn row(self, index: usize, count: usize) -> std::ops::Range<usize> {
+        let first = self.first_row as usize;
+        if index < first {
+            return 0..first.min(count);
+        }
+        let columns = (self.columns as usize).max(1);
+        let start = first + (index - first) / columns * columns;
+        start..(start + columns).min(count)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CandidateInfo {
+    pub grid: Option<CandidateGrid>,
     pub current_page: i32,
     pub is_last_page: bool,
     pub total_pages: i32,
@@ -140,6 +165,9 @@ int_enum!(LayoutType {
 int_enum!(LayoutAlignType { Bottom = 0, Center = 1, Top = 2 } default Bottom);
 
 pub const INLINE_PREEDIT_CAPABLE: i32 = 1;
+/// The server uses the schema's full row width for upright candidate grids.
+/// In UIStyle only. Existing clients can ignore it without changing the wire format.
+pub const ALIGNED_VERTICAL_GRID: i32 = 1 << 1;
 
 /// One macro lists every field once, so the struct, the codec and the equality test
 /// can never drift apart.

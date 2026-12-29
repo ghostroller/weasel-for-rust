@@ -15,6 +15,10 @@ use weasel_ipc::types::{
     TextRange, UIStyle,
 };
 
+mod grid;
+mod vertical_grid;
+pub use grid::GridLayout;
+
 /// Candidates beyond this many are ignored, as in the original.
 pub const MAX_CANDIDATES: usize = 100;
 
@@ -107,6 +111,11 @@ pub const fn is_transparent(color: i32) -> bool {
     color as u32 & 0xff00_0000 == 0
 }
 
+pub fn aligned_vertical(style: &UIStyle) -> bool {
+    style.layout_type == LayoutType::VerticalText
+        && style.client_caps & weasel_ipc::types::ALIGNED_VERTICAL_GRID != 0
+}
+
 macro_rules! scaled {
     ($($f:ident),* $(,)?) => {
         /// The lengths of `UIStyle` in device pixels.
@@ -176,6 +185,7 @@ pub struct Layout {
     pub status_icon: Rect,
     pub prev_page: Rect,
     pub next_page: Rect,
+    pub grid: Option<GridLayout>,
     pub candidates: Vec<Candidate>,
     pub inline_preedit: bool,
     pub show_icon: bool,
@@ -314,6 +324,7 @@ struct Job<'a> {
 }
 
 /// Computes the layout the style asks for.
+#[cfg(test)]
 pub fn compute(
     style: &UIStyle,
     ctx: &Context,
@@ -321,7 +332,21 @@ pub fn compute(
     screen: &Screen,
     m: &mut dyn Measure,
 ) -> Layout {
+    compute_with_grid_width(style, ctx, status, screen, m, 0)
+}
+
+/// Once the original row has scrolled away it can no longer be measured.
+/// Keep its width for the rest of this panel, within the current work area.
+pub(crate) fn compute_with_grid_width(
+    style: &UIStyle, ctx: &Context, status: &Status, screen: &Screen, m: &mut dyn Measure,
+    previous_width: i32,
+) -> Layout {
     let mut job = Job::new(style, ctx, status, screen, m);
+    if ctx.cinfo.grid.is_some_and(|g| g.expanded) && ctx.cinfo.current_page > 1 && previous_width > 0 {
+        let width = previous_width - 2 * job.l.offset_x;
+        job.l.px.min_width = width;
+        job.l.px.max_width = width;
+    }
     if is_fullscreen(style.layout_type) {
         job.full_screen();
     } else {
@@ -390,7 +415,7 @@ impl<'a> Job<'a> {
             label_on: (style.label_font_point > 0) as i32,
             text_on: (style.font_point > 0) as i32,
             comment_on: (style.comment_font_point > 0) as i32,
-            page_enabled: !is_transparent(style.prevpage_color)
+            page_enabled: !aligned_vertical(style) && !is_transparent(style.prevpage_color)
                 && !is_transparent(style.nextpage_color),
             vertical_text: is_vertical_text(style.layout_type),
             bg: Rect::default(),
@@ -407,6 +432,17 @@ impl<'a> Job<'a> {
 
     /// Everything except the full-screen wrapper.
     fn plain(&mut self) {
+        if matches!(self.style.layout_type, LayoutType::Horizontal | LayoutType::VerticalText)
+            && self.n > 0
+            && let Some(grid) = self.ctx.cinfo.grid
+        {
+            if self.vertical_text {
+                self.vertical_grid(grid);
+            } else {
+                self.grid(grid);
+            }
+            return;
+        }
         match self.style.layout_type {
             LayoutType::Vertical | LayoutType::VerticalFullscreen => self.vertical(),
             LayoutType::Horizontal | LayoutType::HorizontalFullscreen => self.horizontal(),
@@ -461,11 +497,22 @@ impl<'a> Job<'a> {
         self.text_sizes.clear();
         self.comment_sizes.clear();
         let mut label = Vec::new();
+        // Reserve the label's place even on inactive rows. Hovering a different
+        // row must not shift the targets between mouse-down and mouse-up.
+        let active = ctx.cinfo.grid.map(|g| g.row(self.id, self.n));
         for i in 0..self.n {
             let text_of = |list: &'a [Text]| list.get(i).map_or(&[][..], |t| &t.str[..]);
             let mut size = Size::default();
             if self.label_on != 0 {
-                format_label(text_of(&ctx.cinfo.labels), &self.style.label_text_format, &mut label);
+                let mut raw = text_of(&ctx.cinfo.labels);
+                let digit;
+                if let (Some(g), Some(row)) = (ctx.cinfo.grid, &active) && raw.is_empty() {
+                    let col = i - g.row(i, self.n).start;
+                    digit = [b'0' as u16 + ((col + 1) % 10) as u16];
+                    raw = ctx.cinfo.labels.get(row.start + col)
+                        .filter(|t| !t.is_empty()).map_or(&digit[..], |t| &t.str);
+                }
+                format_label(raw, &self.style.label_text_format, &mut label);
                 size = self.m.measure(&label, Font::Label);
             }
             self.label_sizes.push(size);
@@ -1698,6 +1745,58 @@ mod tests {
         assert_eq!((a.rect, b.rect), (rc(16, 42, 84, 62), rc(16, 68, 84, 88)));
         assert_eq!((b.label, b.text), (rc(16, 70, 32, 86), rc(36, 68, 46, 88)));
         assert_eq!(b.comment, rc(50, 72, 68, 84));
+    }
+
+    #[test]
+    fn grid_keeps_the_strip_and_aligns_the_columns() {
+        let mut s = style(LayoutType::Horizontal);
+        s.inline_preedit = true;
+        s.client_caps = INLINE_PREEDIT_CAPABLE;
+        s.hilited_mark_color = -1;
+        let mut ctx = content();
+        let grid = weasel_ipc::types::CandidateGrid { first_row: 2, columns: 2, expanded: false, token: 1 };
+        ctx.cinfo.grid = Some(grid);
+        let compact = lay_out(&s, &ctx, &composing(), &SCREEN);
+        assert!(compact.preedit.is_null() && compact.prev_page.is_null());
+        assert!(compact.next_page.left >= compact.candidates[1].rect.right + compact.px.hilite_padding_x);
+        ctx.cinfo.grid = Some(weasel_ipc::types::CandidateGrid { expanded: true, token: 2, ..grid });
+        ctx.cinfo.candies.extend(["拟好", "你", "你好啊", "妮", "泥"].map(|t| Text::new(w(t))));
+        ctx.cinfo.highlighted = 3;
+        let opened = lay_out(&s, &ctx, &composing(), &SCREEN);
+        assert_eq!(compact.size.cx, opened.size.cx);
+        assert_eq!(compact.candidates, opened.candidates[..2]);
+        assert_eq!(compact.next_page, opened.prev_page);
+        assert!(opened.next_page.top > opened.prev_page.bottom);
+        for (i, c) in opened.candidates.iter().enumerate().skip(2) {
+            assert!(c.label.is_null());
+            assert_eq!(c.rect.left, opened.candidates[2 + i % 2].rect.left);
+            assert!(c.rect.top >= opened.candidates[i - 2].rect.bottom + 2 * opened.px.hilite_padding_y);
+        }
+        ctx.cinfo.is_last_page = true;
+        let last = lay_out(&s, &ctx, &composing(), &SCREEN);
+        assert!(last.next_page.is_null() && !last.prev_page.is_null());
+    }
+
+    #[test]
+    fn grid_fits_long_words_without_splitting_surrogates() {
+        let s = style(LayoutType::Horizontal);
+        let mut ctx = content();
+        ctx.cinfo.grid = Some(weasel_ipc::types::CandidateGrid {
+            first_row: 2, columns: 2, expanded: true, token: 1,
+        });
+        let long = Text::new(w(&"𠮷野家".repeat(100)));
+        ctx.cinfo.candies[1] = long.clone();
+        ctx.cinfo.candies.extend([long.clone(), long]);
+        let screen = Screen { scale: 2.0, work_area: rc(-400, 0, 0, 800), ..SCREEN };
+        let l = lay_out(&s, &ctx, &composing(), &screen);
+        assert_eq!(l.size.cx, 400);
+        assert!(l.preedit.bottom < l.candidates[0].rect.top);
+        let grid = l.grid.unwrap();
+        for (i, c) in l.candidates.iter().enumerate().skip(1) {
+            let short = grid.shortened[i].as_ref().unwrap();
+            assert!(String::from_utf16(short).unwrap().ends_with('…'));
+            assert!(c.text.right <= c.rect.right && c.rect.right < l.next_page.left);
+        }
     }
 
     #[test]

@@ -137,6 +137,8 @@ struct State {
 
     last_count: usize,
     hover: Option<usize>,
+    /// A release must belong to a press on this same candidate screen.
+    pressed: Option<usize>,
     last_cursor: POINT,
     bar_scale: f32,
     preview: Preview,
@@ -178,7 +180,9 @@ impl State {
         };
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-            self.work_area = from_win32(info.rcWork);
+            let work = from_win32(info.rcWork);
+            self.stale |= self.ctx.cinfo.grid.is_some() && self.work_area != work;
+            self.work_area = work;
         }
         let changed = monitor != self.monitor;
         self.monitor = monitor;
@@ -199,7 +203,8 @@ impl State {
         text.configure(&self.style, self.dpi);
         let scale = (f64::from(self.dpi) / 96.0) as f32;
         let screen = Screen { scale, icon: icon_size, work_area: self.work_area };
-        self.layout = layout::compute(&self.style, &self.ctx, &self.status, &screen, text);
+        let width = self.layout.grid.as_ref().map_or(0, |_| self.layout.size.cx);
+        self.layout = layout::compute_with_grid_width(&self.style, &self.ctx, &self.status, &screen, text, width);
         self.reversal = Reversal::new(&self.layout, &self.ctx);
         self.blank = paint::is_blank(&self.style, &self.ctx, &self.status, in_server, scale);
         self.stale = false;
@@ -736,6 +741,16 @@ impl Panel {
         match self.state.try_borrow_mut() {
             Ok(mut s) => {
                 if s.ctx != *ctx {
+                    // Pages without a grid token (including a one-page list)
+                    // can change between button-down and button-up as well.
+                    if s.ctx.cinfo.grid != ctx.cinfo.grid
+                        || s.ctx.cinfo.current_page != ctx.cinfo.current_page
+                        || s.ctx.cinfo.candies != ctx.cinfo.candies
+                    {
+                        s.pressed = None;
+                        s.hover = None;
+                        s.bar_scale = 1.0;
+                    }
                     s.ctx = ctx.clone();
                     s.stale = true;
                 }
@@ -793,6 +808,9 @@ impl Panel {
 
     pub fn hide(&self) {
         let Some(hwnd) = self.hwnd() else { return };
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.pressed = None;
+        }
         if !sys::loader_lock_held() && unsafe { IsWindowVisible(hwnd) }.as_bool() {
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
         }
@@ -974,7 +992,7 @@ impl Panel {
                 if let Ok(mut s) = self.state.try_borrow_mut() {
                     let dpi = s.dpi;
                     s.find_monitor();
-                    if s.dpi == dpi {
+                    if s.dpi == dpi && !s.stale {
                         return Some(LRESULT(0));
                     }
                 }
@@ -1064,6 +1082,7 @@ impl Panel {
         {
             let Ok(mut state) = self.state.try_borrow_mut() else { return };
             let s = &mut *state;
+            s.pressed = None;
             if s.preview.on {
                 let (mut p, mut rc) = (POINT::default(), RECT::default());
                 unsafe {
@@ -1094,6 +1113,7 @@ impl Panel {
                 && let Some(i) = s.candidate_at(x, y)
             {
                 s.bar_scale = 0.8;
+                s.pressed = Some(i);
                 pressed = true;
                 if usize::try_from(info.highlighted) != Ok(i) {
                     event = Some(UiEvent { hover: Some(i), ..UiEvent::default() });
@@ -1141,9 +1161,12 @@ impl Panel {
             if s.blank || s.layout.candidates.is_empty() {
                 return;
             }
-            let Some(i) = s.highlighted() else { return };
+            let Some(i) = s.pressed.take() else { return };
             s.bar_scale = 1.0;
-            selected = s.candidate_box(i).contains(x, y).then_some(i);
+            // The TSF hover reply may still be queued. A grid selection already
+            // carries its own screen token, so it need not wait for that reply.
+            let ready = s.ctx.cinfo.grid.is_some() || s.highlighted() == Some(i);
+            selected = (ready && s.candidate_box(i).contains(x, y)).then_some(i);
         }
         let _ = unsafe { KillTimer(Some(hwnd), PRESSED_TIMER) };
         let Some(i) = selected else {

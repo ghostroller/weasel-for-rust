@@ -265,6 +265,9 @@ impl Service {
             return false;
         }
         let Some(mut key) = key::convert(w.0 as u16, KeyInfo(l.0 as u32), &state) else { return false };
+        if key.mask & mask::RELEASE == 0 {
+            self.candidates.before_key_down();
+        }
         if self.candidates.is_reposition() {
             // the window above the caret lists its candidates bottom-up
             key.keycode = match key.keycode {
@@ -340,7 +343,7 @@ impl Service {
         self.pauses.look_again();
         self.candidates.forget_position();
         let Some(home) = self.candidates.document() else { return };
-        if doc == Some(&home) { self.candidates.show_again() } else { self.candidates.hide() }
+        if doc == Some(&home) { self.candidates.show_again() } else { self.leave_document() }
     }
 
     fn on_thread_focus(&self) {

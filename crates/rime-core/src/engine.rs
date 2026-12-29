@@ -239,6 +239,13 @@ pub trait Sink {
     fn message(&self, ty: &str, value: &str);
 }
 
+/// Set for one key when the front end handles the selector's paging actions.
+#[derive(Clone, Copy)]
+pub(crate) struct Paging {
+    pub selection_row: Option<(usize, usize)>,
+    pub backward: Option<bool>,
+}
+
 pub struct Engine {
     pub env: Rc<Env>,
     me: Weak<Engine>,
@@ -256,6 +263,7 @@ pub struct Engine {
     schema: RefCell<Rc<Schema>>,
     components: RefCell<Rc<Components>>,
     sink: Rc<dyn Sink>,
+    pub(crate) paging: Cell<Option<Paging>>,
     /// The switcher owns a passive engine: a context without segmentation or translation.
     passive: bool,
     switcher: RefCell<Option<Rc<Switcher>>>,
@@ -281,6 +289,7 @@ impl Engine {
             schema: RefCell::new(schema),
             components: Default::default(),
             sink,
+            paging: Cell::new(None),
             passive,
             switcher: Default::default(),
             active_engine: Default::default(),

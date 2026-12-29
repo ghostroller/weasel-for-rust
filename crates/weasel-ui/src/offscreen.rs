@@ -48,6 +48,7 @@ pub struct Picture {
 pub struct Offscreen {
     shapes: Shapes,
     text: TextEngine,
+    grid_width: i32,
 }
 
 impl Default for Offscreen {
@@ -58,7 +59,7 @@ impl Default for Offscreen {
 
 impl Offscreen {
     pub fn new() -> Self {
-        Offscreen { shapes: Shapes::default(), text: TextEngine::new() }
+        Offscreen { shapes: Shapes::default(), text: TextEngine::new(), grid_width: 0 }
     }
 
     /// Forgets the font sizes the last full-screen search ended with.
@@ -73,7 +74,9 @@ impl Offscreen {
             icon: view.icon_size,
             work_area: Rect::new(0, 0, view.screen.0, view.screen.1),
         };
-        layout::compute(style, ctx, status, &screen, &mut self.text)
+        let layout = layout::compute_with_grid_width(style, ctx, status, &screen, &mut self.text, self.grid_width);
+        self.grid_width = layout.grid.as_ref().map_or(0, |_| layout.size.cx);
+        layout
     }
 
     /// The rectangles of the layout in a fixed order, for comparison with the original:
@@ -162,4 +165,214 @@ pub(crate) fn numbers(l: &Layout) -> Vec<i32> {
     out.push(flags(&l.text_round));
     out.extend(l.candidates.iter().map(|c| flags(&c.round)));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weasel_ipc::{ALIGNED_VERTICAL_GRID, CandidateGrid, INLINE_PREEDIT_CAPABLE, LayoutType, Text, w};
+
+    #[test]
+    fn biesu_keeps_words_aligned_and_the_comment_visible_as_numbers_move() {
+        let _guard = crate::tests::alone();
+        let mut renderer = Offscreen::new();
+        let status = Status { composing: true, ..Status::default() };
+        let mut style = UIStyle {
+            layout_type: LayoutType::VerticalText,
+            vertical_text_left_to_right: true,
+            inline_preedit: true,
+            client_caps: INLINE_PREEDIT_CAPABLE | ALIGNED_VERTICAL_GRID,
+            font_face: w("Microsoft YaHei"),
+            label_font_face: w("Consolas"),
+            comment_font_face: w("Microsoft YaHei"),
+            font_point: 12,
+            label_font_point: 10,
+            comment_font_point: 10,
+            label_text_format: w("%s"),
+            comment_text_color: -1,
+            hilited_comment_text_color: -1,
+            hilited_mark_color: -1,
+            margin_x: 8,
+            margin_y: 8,
+            hilite_padding_x: 6,
+            hilite_padding_y: 6,
+            candidate_spacing: 12,
+            ..UIStyle::default()
+        };
+        let mut ctx = Context { preedit: Text::new(w("biesu")), ..Context::default() };
+        ctx.cinfo.grid = Some(CandidateGrid { first_row: 10, columns: 10, expanded: true, token: 1 });
+        ctx.cinfo.current_page = 1;
+        ctx.cinfo.candies = [
+            "别墅", "别说", "别署", "别", "憋", "鳖", "瘪", "蹩", "郊", "蔽",
+            "别处", "别", "别的", "别了", "别名", "别看", "别走", "别再", "别急", "别去",
+            "别怕", "别让", "别忘", "别动", "别闹", "别想", "别问", "别扭", "别样", "憋",
+        ]
+        .map(|word| Text::new(w(word)))
+        .into();
+        ctx.cinfo.comments = vec![Text::default(); 30];
+        ctx.cinfo.comments[1] = Text::new(w("bie suo"));
+        for dpi in [96, 120, 144, 168, 192] {
+            let view = View { dpi, ..View::default() };
+            for gap in [6, 0] {
+                style.hilite_spacing = gap;
+                let mut size = None;
+                for index in [1, 11, 21, 0] {
+                    let active = index / 10;
+                    ctx.cinfo.highlighted = index as i32;
+                    ctx.cinfo.labels = vec![Text::default(); 30];
+                    for (i, label) in ctx.cinfo.labels[10 * active..10 * active + 10].iter_mut().enumerate() {
+                        *label = Text::new(w(&((i + 1) % 10).to_string()));
+                    }
+                    let l = renderer.layout(&style, &ctx, &status, &view);
+                    assert_eq!(*size.get_or_insert(l.size), l.size, "index={index}, dpi={dpi}, gap={gap}");
+                    for (i, row) in l.candidates.chunks(10).enumerate() {
+                        for c in row {
+                            assert!(c.text.height() > 0);
+                            assert_eq!(c.text.top, row[0].text.top, "row={i}, index={index}, dpi={dpi}");
+                            assert_eq!(c.label.height() > 0, i == active);
+                        }
+                    }
+                    let word = l.candidates[1];
+                    assert!(word.comment.width() > 0 && word.comment.height() > 0);
+                    assert!(word.text.bottom <= word.comment.top && word.comment.bottom <= word.rect.bottom);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_highlight_is_inset_and_mark_straddles_its_top_edge() {
+        let _guard = crate::tests::alone();
+        let mut renderer = Offscreen::new();
+        let status = Status { composing: true, ..Status::default() };
+        let mut style = UIStyle {
+            layout_type: LayoutType::VerticalText,
+            vertical_text_left_to_right: true,
+            inline_preedit: true,
+            client_caps: INLINE_PREEDIT_CAPABLE | ALIGNED_VERTICAL_GRID,
+            font_face: w("Microsoft YaHei"),
+            label_font_face: w("Consolas"),
+            font_point: 12,
+            label_font_point: 10,
+            margin_x: 8,
+            margin_y: 12,
+            candidate_spacing: 12,
+            hilite_padding_y: 6,
+            back_color: -1,
+            hilited_candidate_back_color: 0xffaaaaaau32 as i32,
+            hilited_mark_color: 0xffff0000u32 as i32, // ABGR, rendered as opaque blue
+            ..UIStyle::default()
+        };
+        for dpi in [96, 120, 144, 168, 192] {
+            let view = View { dpi, ..View::default() };
+            for (n, index, ltr) in [
+                (10, 4, true),
+                (30, 10, true), (30, 17, true), (30, 19, true),
+                (24, 20, false), (24, 22, false), (24, 23, false),
+            ] {
+                style.vertical_text_left_to_right = ltr;
+                let expanded = n > 10;
+                let mut ctx = Context::default();
+                ctx.cinfo.is_last_page = n == 24;
+                let grid = CandidateGrid { first_row: 10, columns: 10, expanded, token: 1 };
+                ctx.cinfo.grid = Some(grid);
+                ctx.cinfo.current_page = i32::from(expanded);
+                ctx.cinfo.highlighted = index as i32;
+                ctx.cinfo.candies = vec![Text::new(w("候选")); n];
+                ctx.cinfo.labels = vec![Text::default(); n];
+                for (i, item) in ctx.cinfo.labels[grid.row(index, n)].iter_mut().enumerate() {
+                    *item = Text::new(w(&((i + 1) % 10).to_string()));
+                }
+                for padding in [1, 6] {
+                    style.hilite_padding_x = padding;
+                    let l = renderer.layout(&style, &ctx, &status, &view);
+                    let hit = l.candidates[index].rect.inflated(l.px.hilite_padding_x, l.px.hilite_padding_y);
+                    assert_eq!(paint::candidate_box(&l, None, index), hit);
+                    let pic = renderer.render(&style, &ctx, &status, &view);
+                    // Measure solid pixels, excluding the antialiased rounded ends.
+                    let bounds = |color: u32| {
+                        let mut rc = Rect::new(pic.width as i32, pic.height as i32, 0, 0);
+                        for (i, &p) in pic.pixels.iter().enumerate() {
+                            if p == color {
+                                let (x, y) = ((i % pic.width) as i32, (i / pic.width) as i32);
+                                rc.left = rc.left.min(x);
+                                rc.right = rc.right.max(x + 1);
+                                rc.top = rc.top.min(y);
+                                rc.bottom = rc.bottom.max(y + 1);
+                            }
+                        }
+                        assert!(rc.width() > 0 && rc.height() > 0, "missing {color:x} at {dpi} DPI");
+                        rc
+                    };
+                    let gray = bounds(0xffaaaaaa);
+                    let blue = bounds(0xff0000ff);
+                    let inset = layout::scale_px(2, dpi as f32 / 96.0).min(l.px.hilite_padding_x);
+                    assert_eq!((gray.left, gray.right), (hit.left + inset, hit.right - inset));
+                    if expanded {
+                        // Scan through the straight sides of the band. Its ends
+                        // must match inset tiles, even on a short reversed row.
+                        let row = grid.row(index, n);
+                        let a = paint::candidate_box(&l, None, row.start);
+                        let b = paint::candidate_box(&l, None, row.end - 1);
+                        let band = a.left.min(b.left) + inset..a.right.max(b.right) - inset;
+                        let y = ((hit.top + hit.bottom) / 2) as usize;
+                        let line = &pic.pixels[y * pic.width..(y + 1) * pic.width];
+                        for (x, &pixel) in line.iter().enumerate() {
+                            let x = x as i32;
+                            let expected = if (gray.left..gray.right).contains(&x) {
+                                0xffaaaaaa
+                            } else if band.contains(&x) {
+                                0xfff3f3f3 // black at 12/255 opacity on white
+                            } else {
+                                0xffffffff
+                            };
+                            assert_eq!(pixel, expected, "band at x={x}, index={index}, dpi={dpi}");
+                        }
+                    }
+                    assert!(blue.top < hit.top && hit.top < blue.bottom);
+                    // Twice the centre coordinates preserve half-pixel differences.
+                    assert!((blue.left + blue.right - hit.left - hit.right).abs() <= 1);
+                    assert!((blue.top + blue.bottom - 2 * hit.top).abs() <= 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upright_panel_has_one_pixel_edge_and_no_light_halo() {
+        let _guard = crate::tests::alone();
+        let mut renderer = Offscreen::new();
+        let style = UIStyle {
+            layout_type: LayoutType::VerticalText,
+            inline_preedit: true,
+            client_caps: INLINE_PREEDIT_CAPABLE | ALIGNED_VERTICAL_GRID,
+            font_face: w("Microsoft YaHei"),
+            font_point: 12,
+            label_font_point: 10,
+            margin_x: 8, margin_y: 8, candidate_spacing: 12, border: 4,
+            shadow_radius: 8, shadow_offset_y: 3, round_corner_ex: 8,
+            back_color: -1, border_color: -1, shadow_color: -1,
+            label_text_color: 0xff444444u32 as i32,
+            ..UIStyle::default()
+        };
+        let mut ctx = Context::default();
+        let status = Status { composing: true, ..Status::default() };
+        for dpi in [96, 120, 144, 192] {
+            let view = View { dpi, ..View::default() };
+            for expanded in [false, true] {
+                let n = if expanded { 30 } else { 10 };
+                ctx.cinfo.grid = Some(CandidateGrid { first_row: 10, columns: 10, expanded, token: 1 });
+                ctx.cinfo.candies = vec![Text::new(w("候选")); n];
+                ctx.cinfo.labels = vec![Text::default(); n];
+                let pic = renderer.render(&style, &ctx, &status, &view);
+                let center = pic.height / 2 * pic.width;
+                let row = &pic.pixels[center..center + pic.width / 2];
+                let rim = row.iter().position(|p| p >> 24 == 255).unwrap();
+                assert!(row[..rim].iter().all(|p| p & 0xffffff == 0 && p >> 24 <= 29));
+                assert_ne!(row[rim - 1], 0);
+                assert_ne!(row[rim], 0xffffffff);
+                assert_eq!(row[rim + 1], 0xffffffff);
+            }
+        }
+    }
 }

@@ -19,6 +19,8 @@ const PAGE: usize = 5;
 pub struct Shared {
     pub inline_preedit: AtomicBool,
     pub paging_on_scroll: AtomicBool,
+    /// Non-zero: present the same five choices in a grid with this token.
+    pub grid_token: AtomicU32,
     /// Table-style input: a fifth letter commits the first four at once.
     pub auto_commit: AtomicBool,
     /// Milliseconds every key takes.
@@ -35,7 +37,10 @@ impl Shared {
         let log = self.log.lock().unwrap();
         log.iter()
             .filter_map(|(_, r)| match r {
-                Request::ProcessKeyEvent(k) | Request::ProcessKeyEventAfter { key: k, .. } => Some((k.keycode, k.mask)),
+                Request::ProcessKeyEvent(k) | Request::ProcessKeyEventAfter { key: k, .. } => {
+                    // The frontend's capabilities are not keyboard modifiers.
+                    Some((k.keycode, k.mask & !(GRID_CAPABLE | ROW_PAGING_CAPABLE)))
+                }
                 _ => None,
             })
             .collect()
@@ -89,6 +94,7 @@ impl Engine {
         let composing = !s.input.is_empty();
         let text = |t: String| Text::new(w(&t));
         let inline_preedit = shared.inline_preedit.load(Ordering::Relaxed);
+        let token = shared.grid_token.load(Ordering::Relaxed);
         let style = (!std::mem::replace(&mut s.style_sent, true)).then(|| {
             Box::new(UIStyle {
                 inline_preedit,
@@ -118,6 +124,7 @@ impl Engine {
             }),
             aux: None,
             cinfo: composing.then(|| CandidateInfo {
+                grid: (token != 0).then_some(CandidateGrid { first_row: 2, columns: 2, expanded: true, token }),
                 current_page: s.page,
                 highlighted: s.highlighted as i32,
                 candies: (0..PAGE).map(|i| text(candidate(&s.input, s.page, i))).collect(),
@@ -243,7 +250,7 @@ impl Handler for Engine {
                 Response::default()
             }
             Request::Call(_) => Response { result: !self.shared.no_menu.load(Ordering::Relaxed) as u32, ..Default::default() },
-            Request::HighlightCandidateOnCurrentPage(i) => {
+            Request::HighlightCandidateOnCurrentPage(i) | Request::Grid { action: GridAction::Highlight(i), .. } => {
                 if let Some((_, s)) = self.sessions.get_mut(&id) {
                     s.highlighted = i as usize;
                 }
@@ -256,7 +263,7 @@ impl Handler for Engine {
                 }
                 self.answer(id, true, None)
             }
-            Request::SelectCandidateOnCurrentPage(i) => {
+            Request::SelectCandidateOnCurrentPage(i) | Request::Grid { action: GridAction::Select(i), .. } => {
                 let commit = self.sessions.get_mut(&id).map(|(_, s)| {
                     candidate(&std::mem::take(&mut s.input), s.page, i as usize)
                 });

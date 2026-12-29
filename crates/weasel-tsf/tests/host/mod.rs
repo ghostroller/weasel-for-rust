@@ -95,7 +95,8 @@ impl Window {
         self.deliver(e);
         pump();
     }
-    fn deliver(&self, e: UiEvent) {
+    /// Like mouse(), but leave the window's posted work on the queue.
+    pub fn deliver(&self, e: UiEvent) {
         self.in_handler.set(true);
         self.callback.borrow().as_ref().expect("a window")(e);
         self.in_handler.set(false);
@@ -441,8 +442,12 @@ impl Host {
     pub fn with_real_window(prepare: impl FnOnce(&mut FakeServer)) -> Host {
         Host::build(true, true, prepare)
     }
+    /// A private instance of the actual server, started by the test.
+    pub fn sandbox(pipe: String) -> Host {
+        let server = FakeServer::new(&pipe);
+        Host::with_server(pipe, true, server)
+    }
     fn build(start: bool, real_window: bool, prepare: impl FnOnce(&mut FakeServer)) -> Host {
-        let alone = one_at_a_time_under_wine();
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let pipe = format!(r"\\.\pipe\weasel-rs-tsf-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let mut server = FakeServer::new(&pipe);
@@ -450,6 +455,10 @@ impl Host {
         if start {
             server.start();
         }
+        Host::with_server(pipe, real_window, server)
+    }
+    fn with_server(pipe: String, real_window: bool, server: FakeServer) -> Host {
+        let alone = one_at_a_time_under_wine();
         let env = Rc::new(TestEnv { pipe, real_window, ..Default::default() });
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();

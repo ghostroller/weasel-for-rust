@@ -7,18 +7,19 @@
 use crate::geom::Rect;
 use crate::icon::StatusIcon;
 use crate::layout::{
-    Font, Layout, Parts, RoundInfo, format_label, is_transparent, is_vertical_text, scale_px,
+    Font, Layout, Parts, RoundInfo, aligned_vertical, format_label, is_transparent, is_vertical_text, scale_px,
 };
 use weasel_ipc::types::{Context, LayoutType, Status, Text, UIStyle};
 
 /// Colours are 0xAABBGGRR as everywhere in the style.
 pub trait Canvas {
     /// Blurred outline; `rc` includes the offset of the shadow already.
-    fn shadow(&mut self, rc: Rect, radius: u32, color: i32, round: &RoundInfo);
+    fn shadow(&mut self, rc: Rect, radius: u32, color: i32, round: &RoundInfo, blur: i32);
     fn fill(&mut self, rc: Rect, radius: u32, color: i32, round: &RoundInfo);
     fn stroke(&mut self, rc: Rect, radius: f32, line: i32, color: i32, round: &RoundInfo);
     fn text(&mut self, rc: Rect, text: &[u16], font: Font, color: i32);
     fn icon(&mut self, rc: Rect, icon: StatusIcon, size: i32);
+    fn chevron(&mut self, rc: Rect, down: bool, color: i32);
 }
 
 /// Vertical displacements while the window sits above the caret with its lines in reverse
@@ -93,6 +94,9 @@ pub fn page_arrows(
     style: &UIStyle,
     reversal: Option<&Reversal>,
 ) -> Option<(Rect, Rect)> {
+    if layout.grid.is_some() {
+        return Some((layout.prev_page, layout.next_page));
+    }
     let shown = !layout.candidates.is_empty()
         && !style.inline_preedit
         && !is_transparent(style.prevpage_color)
@@ -133,6 +137,7 @@ impl Scene<'_> {
                 whole,
                 look.shadow,
                 round,
+                self.style.shadow_radius,
             );
         }
         if !is_transparent(look.back) {
@@ -144,13 +149,48 @@ impl Scene<'_> {
         }
     }
 
+    /// Draw the outline inside the original footprint. Two concentric fills
+    /// give a crisp one-device-pixel edge at fractional DPI, without the halo
+    /// of a wide, centred stroke or a light-coloured opaque shadow.
+    fn aligned_background(&self, canvas: &mut dyn Canvas) {
+        let (px, style) = (&self.layout.px, self.style);
+        let outer = self.layout.content.inflated(px.border / 2, px.border / 2);
+        let round = RoundInfo::default();
+        let radius = (px.round_corner_ex + scale_px(2, self.scale)).max(0) as u32;
+        if !is_transparent(style.shadow_color) && style.shadow_radius > 0 {
+            let alpha = ((style.shadow_color as u32 >> 24) * 29 / 255) << 24;
+            let offset = scale_px(2, self.scale);
+            canvas.shadow(outer.moved(0, offset), radius, alpha as i32, &round, style.shadow_radius.min(4));
+        }
+        if px.border > 0 && !is_transparent(style.border_color) && style.back_color as u32 >> 24 == 255 {
+            // Preserve explicit contrasting borders. For a border matching
+            // the panel derive a restrained edge from the theme's own ink.
+            let edge = if style.border_color == style.back_color {
+                let blend = |shift: u32| {
+                    let bg = (style.back_color as u32 >> shift) & 255;
+                    let fg = (style.label_text_color as u32 >> shift) & 255;
+                    ((bg * 85 + fg * 15 + 50) / 100) << shift
+                };
+                (0xff000000 | blend(16) | blend(8) | blend(0)) as i32
+            } else {
+                style.border_color
+            };
+            canvas.fill(outer, radius, edge, &round);
+            canvas.fill(outer.inflated(-1, -1), radius.saturating_sub(1), style.back_color, &round);
+        } else {
+            canvas.fill(outer, radius, style.back_color, &round);
+        }
+    }
+
     pub fn paint(&self, canvas: &mut dyn Canvas) {
         let (style, ctx, layout) = (self.style, self.ctx, self.layout);
         let has_aux = !ctx.aux.is_empty();
         let n = layout.candidates.len();
         let background =
             if style.inline_preedit { n > 0 || has_aux } else { !ctx.is_empty() };
-        if background {
+        if background && n > 0 && aligned_vertical(style) {
+            self.aligned_background(canvas);
+        } else if background {
             let look = Look {
                 radius: layout.px.round_corner_ex as f32,
                 border: layout.px.border,
@@ -170,6 +210,32 @@ impl Scene<'_> {
         }
         if n > 0 {
             self.candidates(canvas);
+            if let Some(grid) = &layout.grid {
+                let ink = if is_transparent(style.label_text_color) {
+                    style.candidate_text_color
+                } else {
+                    style.label_text_color
+                };
+                let rule = half_alpha(half_alpha(half_alpha(ink)));
+                let rule = if aligned_vertical(style) { half_alpha(rule) } else { rule };
+                let line = |canvas: &mut dyn Canvas, rc| canvas.fill(rc, 0, rule, &RoundInfo::default());
+                for &y in &grid.separators {
+                    let edge = layout.margin_x + layout.offset_x;
+                    line(canvas, Rect::new(edge, y, layout.size.cx - edge, y + 1));
+                }
+                for (rc, down, color) in [
+                    (layout.prev_page, false, style.prevpage_color),
+                    (layout.next_page, true, style.nextpage_color),
+                ] {
+                    if !rc.is_null() {
+                        let inset = rc.height() / 5;
+                        let rtl = is_vertical_text(style.layout_type) && !style.vertical_text_left_to_right;
+                        let x = if rtl { rc.right - 1 } else { rc.left };
+                        line(canvas, Rect::new(x, rc.top + inset, x + 1, rc.bottom - inset));
+                        canvas.chevron(rc, down, if is_transparent(color) { ink } else { color });
+                    }
+                }
+            }
         }
         if layout.show_icon {
             let dy = self.reversal.map_or(0, |r| r.preedit);
@@ -208,7 +274,9 @@ impl Scene<'_> {
         } else {
             canvas.text(all.moved(0, dy), &text.str, Font::Preedit, color);
         }
-        if let Some((prev, next)) = page_arrows(layout, style, self.reversal) {
+        if layout.grid.is_none()
+            && let Some((prev, next)) = page_arrows(layout, style, self.reversal)
+        {
             // An arrow that leads nowhere looks like ordinary text.
             let info = &self.ctx.cinfo;
             let prev_color = if info.current_page != 0 { style.prevpage_color } else { color };
@@ -223,8 +291,37 @@ impl Scene<'_> {
         let n = layout.candidates.len();
         let current = highlighted(self.ctx, n);
         let hover = self.hover.filter(|&i| i < n);
-        let radius = layout.px.round_corner as f32;
+        let aligned = aligned_vertical(style);
+        let radius = if aligned { scale_px(6, self.scale) } else { layout.px.round_corner } as f32;
         let box_of = |i: usize| candidate_box(layout, self.reversal, i);
+        // Use the same painted edges for the selection and both ends of the
+        // numbered row. Keep the full column for hit testing, text and marker.
+        let inset = if aligned {
+            scale_px(2, self.scale).min(layout.px.hilite_padding_x).max(0)
+        } else {
+            0
+        };
+        let tile = |i: usize| {
+            let rc = box_of(i);
+            if current == Some(i) || hover == Some(i) {
+                rc.inflated(-inset, 0)
+            } else {
+                rc
+            }
+        };
+
+        // Tie the shortcut numbers together with a quiet band in the theme's own ink.
+        let numbered = info.grid.filter(|g| g.expanded).zip(current).map(|(g, i)| g.row(i, n));
+        if let Some(row) = &numbered {
+            let (a, b) = (box_of(row.start), box_of(row.end - 1));
+            let rc = Rect::new(a.left.min(b.left), a.top, a.right.max(b.right), a.bottom);
+            let ink = if aligned {
+                (style.candidate_text_color & 0xffffff) | 0x0c000000
+            } else {
+                half_alpha(half_alpha(half_alpha(half_alpha(style.candidate_text_color))))
+            };
+            canvas.fill(rc.inflated(-inset, 0), radius as u32, ink, &RoundInfo::default());
+        }
 
         // All shadows first, or they would darken the neighbours drawn before them.
         for i in (0..n).filter(|&i| Some(i) != hover) {
@@ -234,7 +331,7 @@ impl Scene<'_> {
                 style.candidate_shadow_color
             };
             let look = Look { radius, border: 0, back: 0, shadow, border_color: 0 };
-            self.highlight(canvas, box_of(i), look, &layout.candidates[i].round);
+            self.highlight(canvas, tile(i), look, &layout.candidates[i].round);
         }
         if let Some(i) = hover {
             let look = Look {
@@ -244,24 +341,28 @@ impl Scene<'_> {
                 shadow: half_alpha(style.hilited_candidate_shadow_color),
                 border_color: half_alpha(style.hilited_candidate_border_color),
             };
-            self.highlight(canvas, box_of(i), look, &layout.candidates[i].round);
+            self.highlight(canvas, tile(i), look, &layout.candidates[i].round);
         }
 
         let mut label = Vec::new();
         for (i, c) in layout.candidates.iter().enumerate() {
             let on = Some(i) == current;
             let pick = |a: i32, b: i32| if on { a } else { b };
+            // A theme can repeat the panel background on every tile. In that
+            // case leave the band visible between the first and last shortcut.
+            let use_band = !on && style.candidate_back_color == style.back_color
+                && numbered.as_ref().is_some_and(|row| row.contains(&i));
             let look = Look {
                 radius,
-                border: layout.px.border,
-                back: pick(style.hilited_candidate_back_color, style.candidate_back_color),
+                border: if aligned { 0 } else { layout.px.border },
+                back: if use_band { 0 } else { pick(style.hilited_candidate_back_color, style.candidate_back_color) },
                 shadow: 0,
                 border_color: pick(
                     style.hilited_candidate_border_color,
                     style.candidate_border_color,
                 ),
             };
-            self.highlight(canvas, box_of(i), look, &c.round);
+            self.highlight(canvas, tile(i), look, &c.round);
 
             let dy = self.reversal.and_then(|r| r.candidates.get(i)).copied().unwrap_or(0);
             let mut line = |rc: Rect, text: &[u16], font: Font, color: i32| {
@@ -276,7 +377,8 @@ impl Scene<'_> {
             }
             if let Some(text) = info.candies.get(i) {
                 let color = pick(style.hilited_candidate_text_color, style.candidate_text_color);
-                line(c.text, &text.str, Font::Text, color);
+                let short = layout.grid.as_ref().and_then(|g| g.shortened[i].as_ref());
+                line(c.text, short.unwrap_or(&text.str), Font::Text, color);
             }
             if let Some(text) = info.comments.get(i) {
                 let color = pick(style.hilited_comment_text_color, style.comment_text_color);
@@ -317,7 +419,9 @@ impl Scene<'_> {
         let (area, radius) = if vertical_text {
             let width = length(rc.width(), px.hilite_padding_x);
             let x = rc.left + (rc.width() - width) / 2;
-            (Rect::new(x, rc.top, x + width, rc.top + mark_h), mark_h / 2)
+            // Straddle the top edge of the upright selection, even when pressed.
+            let y = if aligned_vertical(style) { (rc.top - mark_h / 2).max(0) } else { rc.top };
+            (Rect::new(x, y, x + width, y + mark_h), mark_h / 2)
         } else {
             let height = length(rc.height(), px.hilite_padding_y);
             let y = rc.top + (rc.height() - height) / 2;

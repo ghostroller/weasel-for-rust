@@ -376,8 +376,8 @@ impl Frame<'_> {
 }
 
 impl Canvas for Frame<'_> {
-    fn shadow(&mut self, rc: Rect, radius: u32, color: i32, round: &RoundInfo) {
-        let sigma = (self.scale * self.style.shadow_radius as f32).min(250.0);
+    fn shadow(&mut self, rc: Rect, radius: u32, color: i32, round: &RoundInfo, blur: i32) {
+        let sigma = (self.scale * blur as f32).min(250.0);
         if sigma <= 0.0 || rc.width() <= 0 || rc.height() <= 0 {
             return;
         }
@@ -530,6 +530,27 @@ impl Canvas for Frame<'_> {
         }
     }
 
+    /// Two round-ended strokes. Reflecting about the centre gives one smooth
+    /// join, independent of the symbols available in the user's fonts.
+    fn chevron(&mut self, rc: Rect, down: bool, color: i32) {
+        self.begin();
+        let color = premultiplied(color);
+        let cx = (rc.left + rc.right) as f32 * 0.5;
+        let cy = (rc.top + rc.bottom) as f32 * 0.5;
+        let half = (rc.width().min(rc.height()) as f32 * 0.19).max(1.0);
+        let radius = (half * 0.16).max(0.75);
+        for y in self.px.rows(rc) {
+            let row = self.px.row(y);
+            let dy = (y as f32 + 0.5 - cy) * if down { -1.0 } else { 1.0 } + half * 0.5;
+            for x in rc.left..rc.right {
+                let dx = (x as f32 + 0.5 - cx).abs();
+                let t = ((dx + dy) * 0.5).clamp(0.0, half);
+                let distance = ((dx - t).powi(2) + (dy - t).powi(2)).sqrt();
+                dot(row, x, color, ((radius + 0.5 - distance) * 255.0) as u8);
+            }
+        }
+    }
+
     fn text(&mut self, rc: Rect, text: &[u16], font: Font, color: i32) {
         // Invisible text costs as much as visible text.
         if is_transparent(color) {
@@ -674,7 +695,7 @@ mod tests {
             |f, rc, _, red| f.fill(rc, 6, red, &ROUND),
             |f, rc, white, _| f.fill(rc, 0, white, &ROUND),
             |f, rc, white, _| f.stroke(rc, 4.0, 3, white, &ROUND),
-            |f, rc, white, _| f.shadow(rc, 4, white, &ROUND),
+            |f, rc, white, _| f.shadow(rc, 4, white, &ROUND, f.style.shadow_radius),
         ];
         for (i, paint) in paints.into_iter().enumerate() {
             let mut data = canvas(60, 40);

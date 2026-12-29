@@ -175,6 +175,80 @@ fn decode(m: &Message) -> Option<Message> {
 const N: KeyEvent = KeyEvent { keycode: 'n' as u32, mask: 0 };
 
 #[test]
+fn grid_capabilities_preserve_v1_key_messages_and_modifiers() {
+    let mut out = codec::Writer::default();
+    // v1 clients, the first horizontal-only grid DLL, and the row-paging DLL.
+    for caps in [0, GRID_CAPABLE, GRID_CAPABLE | ROW_PAGING_CAPABLE] {
+        for modifiers in [0, 0x4001, 0xffff] {
+            let key = KeyEvent { keycode: 0xff56, mask: caps | modifiers };
+            assert_eq!(expand_modifiers(key.mask), expand_modifiers(modifiers));
+            for (tag, size, request) in [
+                (3, 13, Request::ProcessKeyEvent(key)),
+                (17, 19, Request::ProcessKeyEventAfter { key, before: TextBefore::new(&w("你")) }),
+            ] {
+                let sent = Message { session: 7, request };
+                sent.encode(&mut out);
+                assert_eq!((out.buf[4], out.buf.len()), (tag, size));
+                assert_eq!(&out.buf[9..13], &key.mask.to_le_bytes());
+                assert_eq!(decode(&sent), Some(sent));
+            }
+        }
+    }
+}
+
+#[test]
+fn grid_is_an_optional_extension_after_the_v1_style() {
+    for action in [
+        GridAction::Select(20), GridAction::Highlight(7), GridAction::Collapse,
+        GridAction::Page { backward: true }, GridAction::Page { backward: false },
+    ] {
+        let m = Message { session: 3, request: Request::Grid { token: 42, action } };
+        assert_eq!(decode(&m), Some(m));
+    }
+    let mut r = sample(34);
+    r.style = Some(Box::new(UIStyle {
+        layout_type: LayoutType::VerticalText,
+        vertical_text_left_to_right: true,
+        ..Default::default()
+    }));
+    let mut old = codec::Writer::default();
+    r.encode(&mut old);
+    assert_eq!(Response::decode(&old.buf), Some(r.clone()));
+    r.cinfo.as_mut().unwrap().grid = Some(CandidateGrid { first_row: 10, columns: 6, expanded: true, token: 42 });
+    let mut out = codec::Writer::default();
+    r.encode(&mut out);
+    old.buf[4] |= 128;
+    assert!(out.buf.starts_with(&old.buf));
+    assert_eq!(Response::decode(&out.buf), Some(r.clone()));
+    for n in old.buf.len()..out.buf.len() {
+        assert!(Response::decode(&out.buf[..n]).is_none());
+    }
+    r.cinfo.as_mut().unwrap().grid.as_mut().unwrap().columns = 0;
+    r.encode(&mut out);
+    assert!(Response::decode(&out.buf).is_none());
+}
+
+#[test]
+fn active_row_labels_survive_a_scrolled_viewport() {
+    let mut out = codec::Writer::default();
+    for (first_row, count, start) in [(10, 34, 10), (10, 34, 16), (6, 30, 24), (6, 26, 24)] {
+        let mut r = sample(count);
+        let menu = r.cinfo.as_mut().unwrap();
+        menu.grid = Some(CandidateGrid { first_row, columns: 6, expanded: true, token: 42 });
+        menu.highlighted = start + 1;
+        menu.labels = (0..count as i32)
+            .map(|i| if (start..start + 6).contains(&i) {
+                Text::new(w(&(i - start + 1).to_string()))
+            } else {
+                Text::default()
+            })
+            .collect();
+        r.encode(&mut out);
+        assert_eq!(Response::decode(&out.buf), Some(r));
+    }
+}
+
+#[test]
 fn the_text_before_the_caret_travels_with_the_key() {
     let longest = w(&"长".repeat(TextBefore::MAX));
     for text in [w(""), w("今天天气"), w("a\r𠀀b\u{fffc}"), longest.clone()] {

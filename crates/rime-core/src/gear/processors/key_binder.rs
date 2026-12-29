@@ -181,8 +181,14 @@ impl KeyBinder {
         match action {
             Action::Send(keys) => {
                 self.redirecting.set(true);
+                // A sequence may both turn a page and choose from it. Keep those
+                // operations together in the engine, before the front end redraws.
+                let paging = if keys.len() > 1 { engine.paging.take() } else { None };
                 for key in keys {
                     engine.process_synthetic_key(key);
+                }
+                if paging.is_some() {
+                    engine.paging.set(paging);
                 }
                 self.redirecting.set(false);
             }

@@ -94,9 +94,13 @@ impl Processor for Selector {
             }
         };
         let Some(index) = index else { return ProcessResult::Noop };
-        let selected = engine.composition.borrow().last().map_or(0, |s| s.selected_index);
-        if index < schema.page_size {
-            engine.select(selected / schema.page_size * schema.page_size + index);
+        let (start, len) = engine.paging.get().and_then(|p| p.selection_row).unwrap_or_else(|| {
+            let selected = engine.composition.borrow().last().map_or(0, |s| s.selected_index);
+            (selected / schema.page_size * schema.page_size, schema.page_size)
+        });
+        // A number beyond the row must not pick from the following row.
+        if index < len && start.checked_add(len).is_some() {
+            engine.select(start + index);
         }
         ProcessResult::Accepted
     }
@@ -113,11 +117,24 @@ fn go_to(engine: &Engine, index: usize) -> bool {
     }
     true
 }
+/// Capture the action here, after schema bindings and layout-specific keymaps.
+fn request_page(engine: &Engine, backward: bool) -> bool {
+    let Some(mut paging) = engine.paging.get() else { return false };
+    paging.backward = Some(backward);
+    engine.paging.set(Some(paging));
+    true
+}
 fn previous_page(engine: &Engine) -> bool {
+    if request_page(engine, true) {
+        return true;
+    }
     let Some(segment) = last_segment(engine) else { return false };
     go_to(engine, segment.selected_index.saturating_sub(engine.schema().page_size))
 }
 fn next_page(engine: &Engine) -> bool {
+    if request_page(engine, false) {
+        return true;
+    }
     let Some(segment) = last_segment(engine) else { return false };
     let Some(menu) = segment.menu else { return false };
     let schema = engine.schema();

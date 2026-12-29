@@ -6,6 +6,22 @@ use crate::types::*;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Only set by a frontend drawing its own panel. Version 1 servers
+/// already ignore all bits above the 16 packed modifiers.
+pub const GRID_CAPABLE: u32 = 1 << 16;
+/// Sent together with GRID_CAPABLE for horizontal and vertical grids
+/// that scroll by row and number only the active row.
+pub const ROW_PAGING_CAPABLE: u32 = 1 << 17;
+
+/// Indices are relative to the displayed grid, never to the engine page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridAction {
+    Select(u32),
+    Highlight(u32),
+    Page { backward: bool },
+    Collapse,
+}
+
 /// `keycode` is an X11 keysym, `mask` uses the ibus modifier bits of weasel's `KeyEvent.h`
 /// folded to 16 bits (release = 1 << 14); see `expand_modifiers`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,6 +103,7 @@ pub enum Request {
     SelectCandidateOnCurrentPage(u32),
     HighlightCandidateOnCurrentPage(u32),
     ChangePage { backward: bool },
+    Grid { token: u32, action: GridAction },
     SetOption { name: String, value: bool },
     /// Anything that is not about a key: a word that says what is wanted, and what belongs to it, with tabs in between. The answer
     /// is in `Response::commit`, in the same way, a line for each thing. A server that does not know the word says nothing.
@@ -182,6 +199,16 @@ impl Message {
                 w.u8(18);
                 w.str(&crate::types::w(text));
             }
+            Request::Grid { token, action } => {
+                w.u8(19);
+                w.u32(*token);
+                match action {
+                    GridAction::Select(i) => { w.u8(0); w.u32(*i); }
+                    GridAction::Highlight(i) => { w.u8(1); w.u32(*i); }
+                    GridAction::Page { backward } => { w.u8(2); w.bool(*backward); }
+                    GridAction::Collapse => w.u8(3),
+                }
+            }
         }
     }
     pub fn decode(buf: &[u8]) -> Option<Message> {
@@ -221,6 +248,16 @@ impl Message {
                 Request::ProcessKeyEventAfter { key, before: TextBefore::new(&before) }
             }
             18 => Request::Call(from_w(&r.str()?)),
+            19 => Request::Grid {
+                token: r.u32()?,
+                action: match r.u8()? {
+                    0 => GridAction::Select(r.u32()?),
+                    1 => GridAction::Highlight(r.u32()?),
+                    2 => GridAction::Page { backward: r.bool()? },
+                    3 => GridAction::Collapse,
+                    _ => return None,
+                },
+            },
             _ => return None,
         };
         Some(Message { session, request })
@@ -231,13 +268,15 @@ impl Response {
     pub fn encode(&self, w: &mut Writer) {
         w.clear();
         w.u32(self.result);
+        let grid = self.cinfo.as_ref().and_then(|c| c.grid);
         let flags = self.commit.is_some() as u8
             | (self.status.is_some() as u8) << 1
             | (self.preedit.is_some() as u8) << 2
             | (self.aux.is_some() as u8) << 3
             | (self.cinfo.is_some() as u8) << 4
             | (self.inline_preedit as u8) << 5
-            | (self.style.is_some() as u8) << 6;
+            | (self.style.is_some() as u8) << 6
+            | (grid.is_some() as u8) << 7;
         w.u8(flags);
         if let Some(s) = &self.commit {
             w.str(s);
@@ -269,6 +308,13 @@ impl Response {
         if let Some(s) = &self.style {
             s.encode(w);
         }
+        // Keep the v1 layout (including UIStyle) intact.
+        if let Some(g) = grid {
+            w.u32(g.first_row);
+            w.u32(g.columns);
+            w.bool(g.expanded);
+            w.u32(g.token);
+        }
     }
     pub fn decode(buf: &[u8]) -> Option<Response> {
         let mut r = Reader::new(buf);
@@ -294,8 +340,9 @@ impl Response {
         };
         let preedit = if has(2) { Some(r.text()?) } else { None };
         let aux = if has(3) { Some(r.text()?) } else { None };
-        let cinfo = if has(4) {
+        let mut cinfo = if has(4) {
             Some(CandidateInfo {
+                grid: None,
                 current_page: r.i32()?,
                 is_last_page: r.bool()?,
                 total_pages: r.i32()?,
@@ -308,6 +355,24 @@ impl Response {
             None
         };
         let style = if has(6) { Some(Box::new(UIStyle::decode(&mut r)?)) } else { None };
+        if has(7) {
+            let c = cinfo.as_mut()?;
+            let grid = CandidateGrid {
+                first_row: r.u32()?,
+                columns: r.u32()?,
+                expanded: r.bool()?,
+                token: r.u32()?,
+            };
+            let first = grid.first_row as usize;
+            if first == 0 || first > c.candies.len() || grid.expanded != (first < c.candies.len())
+                || grid.columns == 0 || grid.columns > grid.first_row
+                || c.labels.len() != c.candies.len() || c.comments.len() != c.candies.len()
+                || c.highlighted as usize >= c.candies.len()
+            {
+                return None;
+            }
+            c.grid = Some(grid);
+        }
         Some(Response { result, commit, status, preedit, aux, cinfo, inline_preedit: has(5), style })
     }
 }
