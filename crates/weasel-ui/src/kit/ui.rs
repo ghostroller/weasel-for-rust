@@ -44,6 +44,16 @@ pub struct Input {
     /// Notches, down is positive.
     pub wheel: f32,
     pub keys: Vec<Key>,
+    /// The new text of the field that had the focus in the previous picture.
+    pub edit: Option<String>,
+}
+
+/// The only field that needs a Windows control. The scene owns the text.
+pub(super) struct Field {
+    pub id: u64,
+    pub area: Area,
+    pub text: String,
+    pub ascii: bool,
 }
 
 /// What lasts from one picture to the next.
@@ -53,6 +63,8 @@ pub struct Memory {
     /// The control on which the button went down.
     held: u64,
     focus: u64,
+    pub(super) field: Option<Field>,
+    editing: Option<u64>,
     /// The focus came from the keyboard, so it has to be seen.
     by_key: bool,
     /// Controls of the last picture in their order, and where they were.
@@ -324,12 +336,49 @@ impl Ui<'_> {
     pub fn has_focus(&self, id: u64) -> bool {
         self.memory.focus == id && !self.deaf
     }
+    /// A single line. Returns true on Enter. While focused, Windows supplies the caret,
+    /// selection, clipboard and input method. A new value from the scene replaces the text.
+    pub fn edit(&mut self, id: u64, a: Area, text: &mut String, placeholder: &str) -> bool {
+        self.edit_line(id, a, text, placeholder, false)
+    }
+    /// For codes and numbers that should reach the field without composition. The caller
+    /// still checks the actual value, including text pasted from the clipboard.
+    pub fn edit_ascii(&mut self, id: u64, a: Area, text: &mut String, placeholder: &str) -> bool {
+        self.edit_line(id, a, text, placeholder, true)
+    }
+    fn edit_line(&mut self, id: u64, a: Area, text: &mut String, placeholder: &str, ascii: bool) -> bool {
+        if self.memory.editing == Some(id) && let Some(value) = &self.input.edit {
+            text.clone_from(value);
+        }
+        let touch = self.touch(id, a);
+        let focused = self.has_focus(id);
+        let t = self.theme;
+        let inner = Area { x: a.x + 10.0, w: a.w - 20.0, ..a };
+        self.p.fill(a, 8.0, t.back);
+        self.p.stroke(a, 8.0, if focused { 1.6 } else { 1.0 },
+            if focused { t.accent } else { t.line.mix(t.accent, 0.5 * touch.warm) });
+        if text.is_empty() && !focused {
+            self.p.text(inner, placeholder, Type::new(14.0), Align::Left, t.dim);
+        } else {
+            self.p.text(inner, text, Type::new(14.0), Align::Left, t.text);
+        }
+        if focused {
+            self.memory.field = Some(Field { id, area: inner, text: text.clone(), ascii });
+        }
+        focused && self.input.keys.contains(&Key::Press)
+    }
     /// To be called before a picture is drawn: the keyboard moves the focus among the controls of the last one.
     pub fn begin(&mut self) {
+        self.memory.editing = self.memory.field.take().map(|f| f.id);
+        if self.memory.editing.is_some() && self.input.pressed {
+            self.memory.focus = 0;
+        }
         for k in &self.input.keys {
             let step = match k {
                 Key::Next => 1,
                 Key::Previous => -1,
+                Key::Down if self.memory.editing.is_some() => 1,
+                Key::Up if self.memory.editing.is_some() => -1,
                 _ => continue,
             };
             let all = &self.memory.controls;
@@ -345,6 +394,9 @@ impl Ui<'_> {
     }
     /// To be called after that.
     pub fn end(&mut self) {
+        if self.memory.field.is_none() && self.memory.editing == Some(self.memory.focus) {
+            self.memory.focus = 0;
+        }
         if self.input.released || !self.input.down {
             self.memory.held = 0;
         }

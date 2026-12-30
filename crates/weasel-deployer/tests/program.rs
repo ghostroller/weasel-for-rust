@@ -204,6 +204,7 @@ fn everything_opens_the_window_or_works() {
     assert_eq!(way(&["/dict"]), Way::Window(Page::Backup));
     assert_eq!(way(&["/learn"]), Way::Window(Page::Learn));
     assert_eq!(way(&["/show", "MIND"]), Way::Window(Page::Mind));
+    assert_eq!(way(&["/show", "weights"]), Way::Window(Page::Weights));
     assert_eq!(way(&["/nonsense"]), Way::Window(Page::Look));
     assert_eq!(way(&["/Deploy"]), Way::Work { console: false });
     assert_eq!(way(&["/dict", "list"]), Way::Work { console: true });

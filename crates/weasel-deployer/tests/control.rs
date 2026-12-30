@@ -5,7 +5,8 @@
 mod common;
 use common::*;
 use rime_config::Config;
-use weasel_deployer::control::{Control, Effect, Kind, SETTINGS};
+use weasel_deployer::context::Context;
+use weasel_deployer::control::{Control, Effect, Kind, SETTINGS, WeightError};
 
 #[test]
 fn every_setting_goes_there_and_back() {
@@ -89,4 +90,112 @@ fn looks_differ_from_each_other() {
     assert!(c.other_schemes().len() > 20 && c.other_schemes().iter().all(|s| !s.0.starts_with("ours_")));
     assert!(c.schemas().iter().any(|s| s.0 == "smart_pinyin"));
     clean_up(&ctx);
+}
+
+fn weight_context(name: &str) -> Context {
+    let root = std::env::temp_dir().join(format!("weasel-weights-{}-{name}", std::process::id()));
+    let ctx = Context::sandbox(&root);
+    std::fs::create_dir_all(&ctx.dirs.shared).unwrap();
+    std::fs::create_dir_all(&ctx.dirs.user).unwrap();
+    std::fs::write(
+        ctx.dirs.shared.join("smart_pinyin.schema.yaml"),
+        "schema: {schema_id: smart_pinyin}\ntranslator: {choice: {model: test.model}}\n__patch:\n  - smart_pinyin.custom:/patch?\n",
+    ).unwrap();
+    ctx
+}
+
+#[test]
+fn candidate_weights_survive_editing_and_deployment() {
+    let ctx = weight_context("edit");
+    let mut c = Control::open(&ctx);
+    c.change_weight(None, Some(("kk", "看看", 5.0))).unwrap();
+    assert_eq!(c.waiting.take(), Some(Effect::Engine));
+    assert_eq!(Control::open(&ctx).candidate_weights(), [("kk".into(), "看看".into(), 5.0)]);
+    c.change_weight(None, Some(("kk", "KK", -2.0))).unwrap();
+    c.change_weight(Some(("kk", "KK")), Some(("kk", "KK", -1.25))).unwrap();
+    c.change_weight(None, Some(("ab", "a/b", 0.5))).unwrap();
+    c.change_weight(Some(("ab", "a/b")), Some(("cd", "c/d", 0.25))).unwrap();
+    let expected = [("cd".into(), "c/d".into(), 0.25), ("kk".into(), "KK".into(), -1.25), ("kk".into(), "看看".into(), 5.0)];
+    assert_eq!(c.candidate_weights(), expected);
+    rime_config::build_config(&ctx.dirs, "smart_pinyin.schema").unwrap();
+    let schema = rime_config::load_deployed(&ctx.dirs, "smart_pinyin.schema").unwrap();
+    let rules = schema.get_item("translator/choice/candidate_weights");
+    assert_eq!(rules.get("cd").get("c/d").as_double(), Some(0.25));
+    assert_eq!(rules.get("kk").get("KK").as_double(), Some(-1.25));
+    assert_eq!(rules.get("kk").get("看看").as_double(), Some(5.0));
+    assert_eq!(schema.get_str("translator/choice/model"), Some("test.model"));
+    let mut c = Control::open(&ctx);
+    assert_eq!(c.candidate_weights(), expected);
+    for (code, text, _) in &expected {
+        c.change_weight(Some((code, text)), None).unwrap();
+    }
+    assert!(Control::open(&ctx).candidate_weights().is_empty());
+    let schema = rime_config::build_config(&ctx.dirs, "smart_pinyin.schema").unwrap();
+    assert!(schema.get_item("translator/choice/candidate_weights").is_empty());
+    std::fs::remove_dir_all(ctx.dirs.user.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn candidate_weights_save_only_the_preview_changes_together() {
+    use WeightError::*;
+    let ctx = weight_context("preview");
+    let path = ctx.dirs.user.join("smart_pinyin.custom.yaml");
+    let original = "patch:\n  own/key: 7\n  translator/choice/candidate_weights:\n    kk: {看看: +5, KK: -1, 快快: 1.5, other: unknown}\n    k: {看: 2}\n";
+    std::fs::write(&path, original).unwrap();
+    let mut c = Control::open(&ctx);
+    let before = c.candidate_weights();
+    assert_eq!(c.set_weights("KK", &[("看看", 1.0)]), Err(Invalid));
+    assert_eq!(c.set_weights("kk", &[("看看", 0.0), ("KK", f32::INFINITY)]), Err(Invalid));
+    assert_eq!(c.set_weights("kk", &[("看看", 8.0), ("看看", 1.0)]), Err(Duplicate));
+    c.set_weights("kk", &[("看看", 5.0), ("不存在", 0.0)]).unwrap();
+    assert_eq!(c.waiting, None);
+    assert_eq!(c.candidate_weights(), before);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+    c.set_weights("kk", &[("看看", 6.25), ("KK", 0.0), ("kk", -3.0)]).unwrap();
+    assert_eq!(c.waiting.take(), Some(Effect::Engine));
+    let expected = [("k".into(), "看".into(), 2.0), ("kk".into(), "kk".into(), -3.0), ("kk".into(), "快快".into(), 1.5), ("kk".into(), "看看".into(), 6.25)];
+    assert_eq!(c.candidate_weights(), expected);
+    assert_eq!(Control::open(&ctx).candidate_weights(), expected);
+    let schema = rime_config::build_config(&ctx.dirs, "smart_pinyin.schema").unwrap();
+    assert_eq!(schema.get_int("own/key"), Some(7));
+    assert_eq!(schema.get_str("translator/choice/candidate_weights/kk/other"), Some("unknown"));
+
+    c.set_weights("k", &[("看", 0.0)]).unwrap();
+    assert_eq!(c.waiting.take(), Some(Effect::Engine));
+    let patch = Config::load(&path).unwrap().get_item("patch");
+    assert!(patch.get("translator/choice/candidate_weights").get("k").is_null());
+    std::fs::remove_dir_all(ctx.dirs.user.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn candidate_weights_preserve_handwritten_settings_and_reject_invalid_changes() {
+    use WeightError::*;
+    let ctx = weight_context("errors");
+    let path = ctx.dirs.user.join("smart_pinyin.custom.yaml");
+    let original = "patch:\n  speller/algebra/+: [derive/^zh/z/]\n  translator/choice/candidate_weights:\n    kk: {看看: +5, KK: -1, other: unknown}\n";
+    std::fs::write(&path, original).unwrap();
+    let mut c = Control::open(&ctx);
+    assert_eq!(c.candidate_weights(), [("kk".into(), "KK".into(), -1.0), ("kk".into(), "看看".into(), 5.0)]);
+    let old = Some(("kk", "看看"));
+    assert_eq!(c.change_weight(old, Some(("kk", "KK", 5.0))), Err(Duplicate));
+    assert_eq!(c.change_weight(Some(("kk", "空")), None), Err(Missing));
+    for bad in [("K", "看", 1.0), ("kk", "", 1.0), ("kk", "__patch", 1.0), ("kk", "看", f32::NAN)] {
+        assert_eq!(c.change_weight(old, Some(bad)), Err(Invalid));
+    }
+    assert_eq!(c.waiting, None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    c.change_weight(old, Some(("kk", "看看", 6.0))).unwrap();
+    let patch = Config::load(&path).unwrap().get_item("patch");
+    assert_eq!(patch.get("speller/algebra/+").at(0).as_str(), Some("derive/^zh/z/"));
+    assert_eq!(patch.get("translator/choice/candidate_weights").get("kk").get("other").as_str(), Some("unknown"));
+    c.waiting = None;
+    std::fs::write(&path, "patch: {another: 1}").unwrap();
+    assert_eq!(c.change_weight(old, None), Err(Save));
+    assert_eq!(c.waiting, None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "patch: {another: 1}");
+    std::fs::write(&path, "patch: [").unwrap();
+    assert_eq!(Control::open(&ctx).change_weight(None, Some(("kk", "看看", 5.0))), Err(Save));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "patch: [");
+    std::fs::remove_dir_all(ctx.dirs.user.parent().unwrap()).unwrap();
 }

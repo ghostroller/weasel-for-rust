@@ -122,6 +122,115 @@ fn close(window: HWND) {
     unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
 }
 
+fn click(window: HWND, x: f32, y: f32) {
+    let mut rc = RECT::default();
+    unsafe { GetClientRect(window, &mut rc) }.unwrap();
+    let scale = rc.right as f32 / 940.0;
+    let at = LPARAM((((y * scale) as isize) << 16) | (x * scale) as isize);
+    for m in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        unsafe { PostMessageW(Some(window), m, WPARAM(0), at) }.unwrap();
+    }
+}
+
+fn fill_field(window: HWND, last: HWND, text: &str, at: Option<(f32, f32)>) -> HWND {
+    let began = Instant::now();
+    let mut next_click = began;
+    loop {
+        if let Ok(child) = unsafe { FindWindowExW(Some(window), None, w!("EDIT"), None) }
+            && child != last && unsafe { IsWindowVisible(child).as_bool() }
+        {
+            let value = HSTRING::from(text);
+            unsafe {
+                if SendMessageW(child, WM_SETTEXT, None, Some(LPARAM(value.as_ptr() as isize))).0 != 0 {
+                    PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0)).unwrap();
+                    return child;
+                }
+            }
+        }
+        assert!(began.elapsed() < Duration::from_secs(5), "missing field for {text}");
+        // The server can have answered before the preview rows are drawn. Retry until
+        // the requested row has its own visible EDIT, not the one used for the letters.
+        if let Some((x, y)) = at && Instant::now() >= next_click {
+            click(window, x, y);
+            next_click = Instant::now() + Duration::from_millis(150);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn assert_saved_weight(d: &Desktop, score: f32) {
+    let read = || weasel_deployer::control::Control::open(&d.ctx).candidate_weights();
+    let began = Instant::now();
+    while read().is_empty() && began.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(read(), [("kk".into(), "看看".into(), score)]);
+}
+
+/// The real child EDIT and the custom drawn page have to agree on the focused field,
+/// including the last keystroke when Enter applies a change.
+#[test]
+#[ignore = "needs a Windows desktop"]
+fn edit_candidate_weight_in_settings() {
+    let d = Desktop::new("weight_input");
+    let p = d.start("/show weights", SW_HIDE);
+    let window = d.wait();
+    click(window, 825.0, 136.0); // manage rules
+    click(window, 175.0, 198.0);
+    let mut field = HWND::default();
+    for (text, key) in [("kk", 9), ("看看", 9), ("+5", 13)] {
+        field = fill_field(window, field, text, None);
+        unsafe { PostMessageW(Some(field), WM_KEYDOWN, WPARAM(key), LPARAM(0)) }.unwrap();
+    }
+    assert_saved_weight(&d, 5.0);
+    close(window);
+    assert_eq!(p.end(), Some(0));
+}
+
+/// The row that moves up in the preview must keep the adjustment made in its own EDIT.
+#[test]
+#[ignore = "needs a Windows desktop"]
+fn edit_candidate_weight_in_preview() {
+    use weasel_ipc::server::{ConnId, Handler, PipeServer, Remote};
+    use weasel_ipc::{Message, Request, Response};
+
+    struct Preview(std::sync::mpsc::Sender<()>);
+    impl Handler for Preview {
+        fn on_message(&mut self, _: ConnId, msg: Message) -> Response {
+            if matches!(msg.request, Request::Call(ref text) if text == "weights\tkk") {
+                let _ = self.0.send(());
+                return Response { result: 1, commit: Some(weasel_ipc::w("weights\t2\nKK\t-5\n看看\t-7\n")), ..Default::default() };
+            }
+            Response::default()
+        }
+        fn on_disconnect(&mut self, _: ConnId) {}
+    }
+    struct Stop(Remote<Preview>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+
+    let d = Desktop::new("weight_preview");
+    std::fs::write(d.ctx.dirs.user.join("default.custom.yaml"), "patch:\n  schema_list:\n    - schema: smart_pinyin\n").unwrap();
+    let mut server = PipeServer::new(&d.ctx.pipe).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let _stop = Stop(server.remote());
+        s.spawn(move || server.run(&mut Preview(tx)));
+        let p = d.start("/show weights", SW_HIDE);
+        let window = d.wait();
+        let letters = fill_field(window, HWND::default(), "kk", Some((240.0, 136.0)));
+        rx.recv_timeout(Duration::from_secs(5)).expect("the preview requested candidates for kk");
+        fill_field(window, letters, "+5.5", Some((570.0, 381.0))); // second candidate, 看看
+        click(window, 820.0, 663.0);
+        assert_saved_weight(&d, 5.5);
+        close(window);
+        assert_eq!(p.end(), Some(0));
+    });
+}
+
 #[test]
 #[ignore = "needs windows: Wine has no display here"]
 fn it_is_seen_however_it_is_started() {
@@ -169,7 +278,7 @@ fn fast_and_small() {
     let first = times.remove(0);
     times.sort_by(f64::total_cmp);
     println!("window there after {:.0} ms (median of {}), slowest {:.0}, the very first {first:.0}", times[times.len() / 2], times.len(), times[times.len() - 1]);
-    for page in ["look", "type", "learn", "mind", "backup"] {
+    for page in ["look", "type", "learn", "mind", "weights", "backup"] {
         let p = d.start(&format!("/show {page}"), SW_SHOWNORMAL);
         let window = d.wait();
         std::thread::sleep(Duration::from_millis(2500));

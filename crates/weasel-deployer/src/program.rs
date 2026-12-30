@@ -270,7 +270,7 @@ const DICT_USAGE: &str = "Usage: WeaselRsDeployer.exe /dict <command> [arguments
 
 const USAGE: &str = "Usage: WeaselRsDeployer.exe [option]\n\
     without an option       opens the settings\n\
-    /show <page>            opens a page: look, type, learn, mind, backup\n\
+    /show <page>            opens a page: look, type, learn, mind, weights, backup\n\
     /list                   shows all settings and what they may be\n\
     /get <name>             shows a setting\n\
     /set <name> <value>...  changes settings, at once and everywhere\n\

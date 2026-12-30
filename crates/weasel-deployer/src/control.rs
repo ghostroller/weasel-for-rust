@@ -7,8 +7,8 @@
 //! `default.custom.yaml`, `<schema>.custom.yaml`) and under which key is nobody else's business: these are the files of the
 //! official Weasel, in its own format, so whoever edits them by hand can go on doing that.
 use crate::context::Context;
-use rime_config::{Config, CustomSettings, Item, Map};
-use std::collections::BTreeMap;
+use rime_config::{Config, ConfigError, CustomSettings, Item, Map, candidate_weights as weights};
+use std::collections::{BTreeMap, BTreeSet};
 use weasel_ipc::UIStyle;
 use weasel_style::load_ui_style;
 
@@ -19,6 +19,14 @@ pub enum Effect {
     Look,
     /// Schemas are built again, and the server opens them: a blink.
     Engine,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeightError {
+    Invalid,
+    Duplicate,
+    Missing,
+    Save,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,6 +74,7 @@ pub static SETTINGS: &[Setting] = &[
 ];
 
 const SMART: &str = "smart_pinyin";
+const SMART_SCHEMA: &str = "smart_pinyin.schema";
 const FONT: &str = "Microsoft YaHei UI";
 /// Fonts that only fill in what the chosen one does not have.
 const FALLBACK: &str = ", Segoe UI Emoji";
@@ -83,7 +92,7 @@ impl Control {
     pub fn open(ctx: &Context) -> Control {
         let mut files = BTreeMap::new();
         let mut now = BTreeMap::new();
-        for id in ["weasel", "default", "smart_pinyin.schema"] {
+        for id in ["weasel", "default", SMART_SCHEMA] {
             let mut file = CustomSettings::new(&ctx.dirs, &ctx.info, id, "WeaselRs::Settings");
             file.load();
             let mut config = file.config().clone();
@@ -123,7 +132,7 @@ impl Control {
     /// None if there is no such setting.
     pub fn get(&self, name: &str) -> Option<String> {
         const W: &str = "weasel";
-        const S: &str = "smart_pinyin.schema";
+        const S: &str = SMART_SCHEMA;
         let yes = |b: bool| (if b { "on" } else { "off" }).to_string();
         Some(match name {
             "look.layout" => {
@@ -191,7 +200,7 @@ impl Control {
     /// Changes a setting; `save` and `apply` have to follow. Says what is wrong with the value if it is.
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
         const W: &str = "weasel";
-        const S: &str = "smart_pinyin.schema";
+        const S: &str = SMART_SCHEMA;
         let setting = Self::setting(name).ok_or_else(|| format!("there is no setting {name}"))?;
         let value = value.trim();
         let parts: Vec<&str> = value.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
@@ -288,6 +297,119 @@ impl Control {
     /// Writes what was changed to the files of the user.
     pub fn save(&mut self) {
         self.files.values_mut().for_each(|f| _ = f.save());
+    }
+
+    // The compiled schema may still contain rules the user has removed by hand.
+    fn weight_rules(&self) -> Item {
+        self.files[SMART_SCHEMA].custom_config().get_item("patch").get(weights::PATH)
+    }
+
+    /// The editable rules in smart_pinyin.custom.yaml, sorted by input and candidate.
+    pub fn candidate_weights(&self) -> Vec<(String, String, f32)> {
+        let rules = self.weight_rules();
+        let Some(map) = rules.as_map() else { return Vec::new() };
+        weights::entries(map).map(|(code, text, score)| (code.into(), text.into(), score)).collect()
+    }
+
+    fn editable_weights(&self) -> Result<Map, WeightError> {
+        let rules = self.weight_rules();
+        if rules.is_null() { Ok(Map::new()) } else { rules.as_map().cloned().ok_or(WeightError::Invalid) }
+    }
+
+    /// Apply the preview's edits as a single transaction. A zero resets just that candidate.
+    pub fn set_weights(&mut self, code: &str, changes: &[(&str, f32)]) -> Result<(), WeightError> {
+        use WeightError::*;
+        if !weights::valid_code(code) {
+            return Err(Invalid);
+        }
+        let mut rules = self.editable_weights()?;
+        let mut words = match rules.get(code) {
+            Some(item) => item.as_map().ok_or(Invalid)?.clone(),
+            None => Map::new(),
+        };
+        let mut seen = BTreeSet::new();
+        let mut changed = false;
+        for &(text, score) in changes {
+            if !weights::valid_text(text) || !score.is_finite() {
+                return Err(Invalid);
+            }
+            if !seen.insert(text) {
+                return Err(Duplicate);
+            }
+            if score == 0.0 {
+                changed |= words.remove(text).is_some();
+            } else if words.get(text).and_then(Item::as_str).and_then(weights::parse_score) != Some(score) {
+                words.set(text, score.to_string().into());
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        if words.is_empty() {
+            rules.remove(code);
+        } else {
+            rules.set(code, words.into());
+        }
+        self.save_weights(rules)
+    }
+
+    /// Add, edit or delete one rule. Commit both halves of a rename together.
+    pub fn change_weight(&mut self, old: Option<(&str, &str)>, new: Option<(&str, &str, f32)>) -> Result<(), WeightError> {
+        use WeightError::*;
+        if old.is_none() && new.is_none() {
+            return Err(Invalid);
+        }
+        let mut rules = self.editable_weights()?;
+        if let Some((code, text)) = old {
+            let mut words = rules.get(code).and_then(Item::as_map).ok_or(Missing)?.clone();
+            words.remove(text).ok_or(Missing)?;
+            if words.is_empty() {
+                rules.remove(code);
+            } else {
+                rules.set(code, words.into());
+            }
+        }
+        if let Some((code, text, score)) = new {
+            if !weights::valid_code(code) || !weights::valid_text(text) || !score.is_finite() {
+                return Err(Invalid);
+            }
+            let mut words = match rules.get(code) {
+                Some(item) => item.as_map().ok_or(Invalid)?.clone(),
+                None => Map::new(),
+            };
+            if words.get(text).is_some() {
+                return Err(Duplicate);
+            }
+            words.set(text, score.to_string().into());
+            rules.set(code, words.into());
+        }
+        self.save_weights(rules)
+    }
+
+    fn save_weights(&mut self, rules: Map) -> Result<(), WeightError> {
+        use WeightError::Save;
+        let mut file = self.files[SMART_SCHEMA].clone();
+        let custom = file.custom_config();
+        if !custom.is_map("") || !custom.is_map("patch") {
+            return Err(Save);
+        }
+        // Refuse to overwrite an unreadable file or changes made while the window was open.
+        let path = self.ctx.dirs.user.join("smart_pinyin.custom.yaml");
+        match Config::load(&path) {
+            Ok(current) if file.modified() || current.to_yaml() == custom.to_yaml() => {}
+            Err(ConfigError::NotFound(_)) if file.modified() || custom.root().is_null() => {}
+            _ => return Err(Save),
+        }
+        let item = Item::from(rules);
+        file.customize(weights::PATH, item.clone());
+        if !file.save_checked() {
+            return Err(Save);
+        }
+        self.files.insert(SMART_SCHEMA, file);
+        self.now.get_mut(SMART_SCHEMA).unwrap().set_item(weights::PATH, item);
+        self.waiting = Some(Effect::Engine);
+        Ok(())
     }
 
     /// Schemas that are there: number and name.

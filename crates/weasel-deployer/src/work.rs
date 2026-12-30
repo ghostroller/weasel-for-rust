@@ -17,6 +17,8 @@ use weasel_ipc::Client;
 
 pub enum Job {
     Apply(Effect),
+    /// A one-shot reply belongs to just one input. Older replies are dropped when typing continues.
+    Candidates(String, Sender<Option<String>>),
     /// Files and folders to learn from.
     Import(Vec<PathBuf>),
     /// A text that was learned, by the name of its file.
@@ -53,6 +55,10 @@ pub enum Doing {
 #[derive(Default)]
 pub struct Status {
     pub doing: Doing,
+    /// A schema deployment failed after saving settings.
+    pub deploy_failed: bool,
+    /// The window needs to read settings again after restoring user files.
+    pub restored: bool,
     pub documents: Vec<Document>,
     /// Goes up by one when the texts of the user are others.
     pub changes: usize,
@@ -106,6 +112,11 @@ fn run(ctx: &Context, todo: &Receiver<Job>, status: &Shared) {
     let mut next = None;
     while let Some(job) = next.take().or_else(|| todo.recv().ok()) {
         match job {
+            Job::Candidates(letters, reply) => {
+                let mut client = Client::with_pipe_name(&ctx.pipe);
+                let result = if client.connect(None) { client.call(&format!("weights\t{letters}")) } else { None };
+                let _ = reply.send(result);
+            }
             Job::Apply(mut effect) => {
                 status.lock().doing = Doing::Applying;
                 // Somebody who tries one thing after another waits for the last one only.
@@ -118,7 +129,10 @@ fn run(ctx: &Context, todo: &Receiver<Job>, status: &Shared) {
                         }
                     }
                 }
-                apply(ctx, &mut levers, effect);
+                let ok = apply(ctx, &mut levers, effect);
+                if effect == Effect::Engine {
+                    status.lock().deploy_failed = !ok;
+                }
             }
             Job::Import(files) => import(ctx, &mut levers, files, status),
             Job::Forget(name) => {
@@ -138,6 +152,7 @@ fn run(ctx: &Context, todo: &Receiver<Job>, status: &Shared) {
                 status.lock().doing = Doing::Copying;
                 let done = restore(ctx, &mut levers, &from);
                 let mut s = status.lock();
+                s.restored |= done.is_ok();
                 s.changes += 1;
                 s.done = Some(done);
             }

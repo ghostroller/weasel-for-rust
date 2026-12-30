@@ -25,7 +25,9 @@ use std::rc::Rc;
 use std::time::Instant;
 use word_choice::Repair;
 
+mod preview;
 mod smart;
+pub use preview::WeightPreview;
 pub use smart::{Chooser, Reason, Tally, Tolerance, Weighing};
 use smart::{Group, Smart, SmartTranslation, Spoken};
 
@@ -58,6 +60,8 @@ fn kept(words: ScriptLookup) -> Lookup {
 struct Shared {
     options: TranslatorOptions,
     memory: Memory,
+    /// A model may be shared by translators whose custom settings differ.
+    candidate_weights: smart::CandidateWeights,
     spelling_hints: usize,
     always_show_comments: bool,
     enable_correction: bool,
@@ -84,7 +88,6 @@ pub struct ScriptTranslator {
     core_word_length: i32,
     /// Shared with other sessions; `lookups` are siblings of it.
     first: OnceCell<Rc<ScriptLookup>>,
-    name_space: String,
     /// They keep their state from one key to the next.
     lookups: RefCell<Vec<Lookup>>,
     /// Phrases selected one after another in the commit that is being processed.
@@ -93,6 +96,10 @@ pub struct ScriptTranslator {
 }
 
 pub fn create(t: &Ticket) -> Option<Rc<dyn Translator>> {
+    Some(make(t, None))
+}
+
+fn make(t: &Ticket, preview_model: Option<&str>) -> Rc<ScriptTranslator> {
     let c = &t.schema.config;
     let options = TranslatorOptions::new(t);
     let int = |key: &str, default: i32| c.get_int(&t.path(key)).unwrap_or(default);
@@ -103,9 +110,11 @@ pub fn create(t: &Ticket) -> Option<Rc<dyn Translator>> {
     let max_homophones = usize::try_from(int("max_homophones", 1)).unwrap_or(usize::MAX);
     let max_sentences = options.max_sentences as usize;
     let s = Rc::new(ScriptTranslator {
-        chooser: memory.dict.as_ref().and_then(|d| t.engine.env.chooser(t, d)),
+        chooser: memory.dict.as_ref().and_then(|d| match preview_model {
+            Some(file) => t.engine.env.load_chooser(t, d, file),
+            None => t.engine.env.chooser(t, d),
+        }),
         first: OnceCell::new(),
-        name_space: t.name_space.clone(),
         max_word_length,
         core_word_length: if max_word_length <= 0 { core } else { core.min(max_word_length) },
         lookups: Default::default(),
@@ -113,6 +122,7 @@ pub fn create(t: &Ticket) -> Option<Rc<dyn Translator>> {
         learner: OnceCell::new(),
         shared: Rc::new(Shared {
             memory,
+            candidate_weights: smart::CandidateWeights::load(c, &t.path("choice/candidate_weights")),
             simple_sentences: (poet.constant(), max_homophones, max_sentences) == (Some(WORD_PENALTY), 1, 1),
             poet,
             max_homophones,
@@ -126,18 +136,27 @@ pub fn create(t: &Ticket) -> Option<Rc<dyn Translator>> {
             options,
         }),
     });
-    let _ = s.learner.set(connect(t.engine, &s));
+    if preview_model.is_none() {
+        let _ = s.learner.set(connect(t.engine, &s));
+    }
     if let Some(d) = &s.shared.memory.dict {
         // takes 10 ms with a big dictionary: not while somebody waits for his first letter
-        s.first.get_or_init(|| s.first_lookup(t.engine, d));
+        s.first.get_or_init(|| s.first_lookup(t, d));
     }
-    Some(s)
+    s
 }
 
 impl ScriptTranslator {
-    fn first_lookup(&self, engine: &Engine, dict: &Rc<Dictionary>) -> Rc<ScriptLookup> {
-        let t = Ticket::new(engine, &self.name_space, "script_translator");
-        engine.env.lookup(&t, || {
+    fn lookup(&self, input: &str) -> Option<(Lookup, bool)> {
+        let first = self.first.get()?;
+        let use_user = self.shared.memory.user_dict.is_some() && !self.shared.options.is_user_dict_disabled_for(input);
+        let lookup = from_pool(&self.lookups, SPARE_LOOKUPS, input, || kept(first.sibling()));
+        lookup.borrow_mut().set_input(input, use_user);
+        Some((lookup, use_user))
+    }
+
+    fn first_lookup(&self, t: &Ticket, dict: &Rc<Dictionary>) -> Rc<ScriptLookup> {
+        t.engine.env.lookup(t, || {
             let o = &self.shared.options;
             let rules = strings(t.schema.config.get_list(&t.path("canonicalize")));
             let canonicalizer = Projection::load(rules.iter().map(|s| s.as_str())).ok();
@@ -180,15 +199,11 @@ fn from_pool(pool: &RefCell<Vec<Lookup>>, most: usize, input: &str, make: impl F
 impl Translator for ScriptTranslator {
     fn query(&self, engine: &Engine, input: &str, segment: &Segment) -> Option<BoxTranslation> {
         let memory = &self.shared.memory;
-        let dict = memory.dict.as_ref()?;
         if !segment.has_any_tag_in(&self.shared.options.tags) {
             return None;
         }
         memory.finish_session();
-        let use_user = memory.user_dict.is_some() && !self.shared.options.is_user_dict_disabled_for(input);
-        let lookup =
-            from_pool(&self.lookups, SPARE_LOOKUPS, input, || kept(self.first.get_or_init(|| self.first_lookup(engine, dict)).sibling()));
-        lookup.borrow_mut().set_input(input, use_user);
+        let (lookup, use_user) = self.lookup(input)?;
         if let Some(c) = &self.chooser {
             c.borrow_mut().follow(engine);
             let s = Smart::new(&self.shared, c, lookup, segment.start, use_user, engine)?;

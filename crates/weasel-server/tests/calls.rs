@@ -91,5 +91,10 @@ fn nonsense() {
     }
     let long = "a".repeat(60_000);
     assert_eq!(settings.call(&format!("think\t{long}\t{long}")), None);
+    for text in ["weights", "weights\t", "weights\tKK", "weights\tk2", "weights\tkk\tother"] {
+        assert_eq!(settings.call(text), None, "{text:?}");
+    }
+    assert_eq!(settings.call(&format!("weights\t{}", "a".repeat(41))), None);
+    assert_eq!(settings.call("weights\tkk").as_deref(), Some("disabled\n"));
     assert_eq!(candidates(&t.keys("n")), ["你", "你好", "拟好"]);
 }

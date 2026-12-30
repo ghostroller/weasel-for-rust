@@ -64,6 +64,9 @@ fn everything_explains_itself() {
         (Page::Mind, 497.0, 640.0, "AI 挑对"),
         (Page::Mind, 667.0, 640.0, "反应速度"),
         (Page::Mind, 836.0, 640.0, "AI 标记"),
+        (Page::Weights, 240.0, 136.0, "小写字母"),
+        (Page::Weights, 825.0, 136.0, "手动添加"),
+        (Page::Weights, 820.0, 663.0, "保存到 smart_pinyin.custom.yaml"),
         (Page::Backup, 240.0, 670.0, "在浏览器里打开项目主页"),
     ];
     let list = |first: &str| format!("patch:\n  schema_list:\n    - schema: {first}\n");
@@ -154,6 +157,8 @@ fn clicks_change_what_they_show() {
         still.click(&mut app, *x, *y, 1.0);
         assert_eq!(value(&ctx, name), *wanted, "{page:?} {x} {y} {name}");
     }
+    // Let the settings worker finish deploying before removing its working directory.
+    drop(app);
     clean_up(&ctx);
 }
 
@@ -169,6 +174,58 @@ fn slider_writes_when_it_is_let_go() {
     still.draw(&mut app, &at(290.0, false, false, true), 1.0, 0.02);
     still.draw(&mut app, &at(290.0, false, false, false), 1.0, 0.02);
     assert!(value(&ctx, "look.size").parse::<i32>().unwrap() > 20);
+    drop(app);
+    clean_up(&ctx);
+}
+
+#[test]
+fn candidate_weights_add_edit_filter_and_undo() {
+    let ctx = our_context("weight_page");
+    let (mut app, mut still) = open(&ctx, UiLang::Hans, Page::Look);
+    let read = || Control::open(&ctx).candidate_weights();
+    let edit = |still: &mut Still, app: &mut App, x, y, value: &str| {
+        still.click(app, x, y, 1.0);
+        still.draw(app, &Input { edit: Some(value.into()), ..Default::default() }, 1.0, 0.02);
+    };
+    still.click(&mut app, 44.0, 409.0, 1.0);
+    still.click(&mut app, 825.0, 136.0, 1.0);
+    edit(&mut still, &mut app, 175.0, 198.0, "kk");
+    edit(&mut still, &mut app, 380.0, 198.0, "看看");
+    edit(&mut still, &mut app, 650.0, 198.0, "+5");
+    assert!(read().is_empty(), "typing is a draft");
+    still.click(&mut app, 830.0, 198.0, 1.0);
+    assert_eq!(read(), [("kk".into(), "看看".into(), 5.0)]);
+    still.click(&mut app, 611.0, 423.0, 1.0);
+    assert_eq!(read()[0].2, 4.0);
+    still.click(&mut app, 743.0, 423.0, 1.0);
+    assert_eq!(read()[0].2, 5.0);
+    still.click(&mut app, 821.0, 423.0, 1.0);
+    edit(&mut still, &mut app, 380.0, 198.0, "KK");
+    edit(&mut still, &mut app, 650.0, 198.0, "NaN");
+    let enter = Input { keys: vec![Key::Press], ..Default::default() };
+    still.draw(&mut app, &enter, 1.0, 0.02);
+    assert_eq!(read(), [("kk".into(), "看看".into(), 5.0)]);
+    edit(&mut still, &mut app, 650.0, 198.0, "-1.25");
+    still.draw(&mut app, &enter, 1.0, 0.02);
+    let updated = [("kk".into(), "KK".into(), -1.25)];
+    assert_eq!(read(), updated);
+    edit(&mut still, &mut app, 780.0, 325.0, "看看");
+    still.click(&mut app, 867.0, 423.0, 1.0);
+    assert_eq!(read(), updated, "filtered out rows cannot be clicked");
+    edit(&mut still, &mut app, 780.0, 325.0, "KK");
+    still.click(&mut app, 867.0, 423.0, 1.0);
+    assert!(read().is_empty());
+    still.click(&mut app, 202.0, 664.0, 1.0);
+    assert_eq!(read(), updated);
+    edit(&mut still, &mut app, 175.0, 198.0, "wx");
+    edit(&mut still, &mut app, 380.0, 198.0, "微信");
+    edit(&mut still, &mut app, 650.0, 198.0, "2");
+    still.draw(&mut app, &enter, 1.0, 0.02);
+    assert_eq!(read().len(), 2);
+    still.click(&mut app, 867.0, 423.0, 1.0);
+    still.draw(&mut app, &enter, 1.0, 0.02);
+    assert_eq!(read(), [("wx".into(), "微信".into(), 2.0)], "repeating Delete must not remove a second rule");
+    drop(app);
     clean_up(&ctx);
 }
 
@@ -187,5 +244,6 @@ fn schemes_open_above_the_page_and_close_again() {
     assert!(still.commands.is_empty(), "Escape closes the pictures first");
     still.draw(&mut app, &escape, 1.0, 0.02);
     assert_eq!(still.commands.len(), 1, "and then the window");
+    drop(app);
     clean_up(&ctx);
 }

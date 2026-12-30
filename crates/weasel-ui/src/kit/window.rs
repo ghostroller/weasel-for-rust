@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 jonathannzhao
 // SPDX-License-Identifier: GPL-3.0-only
 //! Puts a scene on the screen: as a window of its own, or as a menu that goes away when something else is clicked.
+mod edit;
 use super::paint::{Area, Painter, Tools};
 use super::ui::{Input, Key, Memory, Theme, Ui};
 use crate::dib::Dib;
@@ -110,6 +111,7 @@ struct State {
     size: Cell<(i32, i32)>,
     /// Pixels for a unit.
     scale: Cell<f32>,
+    theme: Cell<Theme>,
     menu: bool,
     /// Asks the scene whether a place is a handle; valid while the loop runs.
     handle: Cell<Option<*const dyn Scene>>,
@@ -159,6 +161,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_MOUSELEAVE | WM_NCMOUSEMOVE => s.push(Event::Gone),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                // Let the input method finish before the scene reads the field.
+                if !s.menu && GetFocus() != hwnd {
+                    let _ = SetFocus(Some(hwnd));
+                }
                 SetCapture(hwnd);
                 s.push(at(l));
                 s.push(Event::Down);
@@ -183,7 +189,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 };
                 s.push(Event::Key(key));
             }
-            WM_SETCURSOR if l.0 as u32 & 0xffff == HTCLIENT => return LRESULT(1), // the loop does it
+            WM_COMMAND if w.0 >> 16 == EN_CHANGE as usize && !s.busy.get() => s.push(Event::Paint),
+            WM_CTLCOLOREDIT => return edit::colors(HDC(w.0 as _), s.theme.get()),
+            // Reapply focus to the active field when switching back from another program.
+            WM_SETFOCUS if !s.menu && !s.busy.get() => s.push(Event::Paint),
+            WM_SETCURSOR if w.0 == hwnd.0 as usize && l.0 as u32 & 0xffff == HTCLIENT => return LRESULT(1), // the loop does it
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
                 let mut p = PAINTSTRUCT::default();
@@ -306,6 +316,7 @@ pub fn run(scene: &mut dyn Scene, frame: Frame, class: &str, title: &str, locale
         dib: RefCell::default(),
         size: Cell::default(),
         scale: Cell::new(scale),
+        theme: Cell::new(Theme::LIGHT),
         menu,
         handle: Cell::new(None),
         busy: Cell::new(false),
@@ -341,6 +352,7 @@ pub fn run(scene: &mut dyn Scene, frame: Frame, class: &str, title: &str, locale
             (false, true) => (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME, WS_EX_APPWINDOW),
             (false, false) => (WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_BORDER, WS_EX_APPWINDOW),
         };
+        let style = if menu { style } else { style | WS_CLIPCHILDREN };
         CreateWindowExW(more, &class, &HSTRING::from(title), style, x, y, cx, cy, None, None, Some(module()), None)
     };
     let Ok(hwnd) = hwnd else { return false };
@@ -362,6 +374,7 @@ pub fn run(scene: &mut dyn Scene, frame: Frame, class: &str, title: &str, locale
 
     let mut tools = Tools::new(locale);
     let (mut memory, mut input) = (Memory::default(), Input::default());
+    let mut editor: Option<edit::Editor> = None;
     let (began, mut last) = (Instant::now(), Instant::now());
     let mut dirty = true;
     let mut shown = false;
@@ -445,6 +458,8 @@ pub fn run(scene: &mut dyn Scene, frame: Frame, class: &str, title: &str, locale
                 let Ok(d) = Dib::reserve(&mut dib, Size { cx: size.0, cy: size.1 }) else { break };
                 let stride = d.stride();
                 let theme = scene.theme();
+                state.theme.set(theme);
+                input.edit = editor.as_mut().and_then(edit::Editor::changed);
                 let dt = last.elapsed().as_secs_f32().min(0.05);
                 last = Instant::now();
                 if menu {
@@ -482,6 +497,9 @@ pub fn run(scene: &mut dyn Scene, frame: Frame, class: &str, title: &str, locale
                 if ui.hand != hand || !shown {
                     hand = ui.hand;
                     unsafe { SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok()) };
+                }
+                if !menu {
+                    edit::Editor::sync(&mut editor, hwnd, memory.field.as_ref(), scale, theme.dark);
                 }
                 state.busy.set(false);
                 let resized = state.size.replace(size) != size;
@@ -579,6 +597,7 @@ pub fn run(scene: &mut dyn Scene, frame: Frame, class: &str, title: &str, locale
         }
     }
     state.handle.set(None);
+    drop(editor);
     unsafe {
         if target.is_some() {
             let _ = RevokeDragDrop(hwnd);

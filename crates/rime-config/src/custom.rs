@@ -141,6 +141,26 @@ impl CustomSettings {
         true
     }
 
+    /// For editors that can report a failure. Replace the file only after the new contents have
+    /// been written in full, so a failed write does not erase the user's other customizations.
+    pub fn save_checked(&mut self) -> bool {
+        if !self.modified {
+            return true;
+        }
+        let path = self.custom_config_path();
+        let part = path.with_extension(format!("yaml.{}.tmp", std::process::id()));
+        if std::fs::File::create_new(&part).is_err() {
+            return false;
+        }
+        sign(&mut self.custom_config, "customization", &self.generator_id, &self.info);
+        if !self.custom_config.save_to(&part) || std::fs::rename(&part, path).is_err() {
+            let _ = std::fs::remove_file(&part);
+            return false;
+        }
+        self.modified = false;
+        true
+    }
+
     /// Sets `patch/<key>`; `key` may contain slashes. The value read by `get_*` changes after the next deployment.
     pub fn customize(&mut self, key: &str, item: Item) -> bool {
         let mut patch = self.custom_config.get_map("patch").unwrap_or_default();

@@ -24,6 +24,7 @@
 //! assert_eq!(config.to_yaml(), "menu:\n  page_size: 5\nschema_list:\n  - schema: luna_pinyin");
 //! ```
 
+pub mod candidate_weights;
 mod compile;
 mod config;
 mod custom;

@@ -40,7 +40,7 @@ impl Color {
         scale(self.0 | 0xff00_0000, self.0 >> 24)
     }
     /// As the text engine wants it: blue first.
-    fn swapped(self) -> i32 {
+    pub(super) fn swapped(self) -> i32 {
         (self.0 & 0xff00_ff00 | self.0 >> 16 & 0xff | (self.0 & 0xff) << 16) as i32
     }
     /// How bright it looks, 0 to 1.

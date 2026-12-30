@@ -14,6 +14,7 @@ use crate::maintenance::Maintenance;
 use crate::place::Place;
 use rime_core::engine::Engine;
 use rime_core::env::Env;
+use rime_core::gear::script::WeightPreview;
 use rime_core::gear::switches::state_label_by_name;
 use rime_core::key;
 use rime_core::schema::Schema;
@@ -170,6 +171,8 @@ pub struct Server {
     /// Keeps dictionaries loaded and the user dictionary open between programs, and has typed
     /// something, so that the first key of the user finds everything in memory.
     _warm: Option<Session>,
+    /// Loaded on demand by the settings window, never used for typing.
+    pub(crate) weight_preview: Option<(Instant, WeightPreview)>,
 
     weasel: Config,
     app_options: AppOptions,
@@ -223,6 +226,7 @@ impl Server {
             next_id: (pid << pid.leading_zeros()) + 1,
             active: 0,
             _warm: None,
+            weight_preview: None,
             weasel: Config::default(),
             app_options: AppOptions::new(),
             base_style: UIStyle::default(),
@@ -314,6 +318,7 @@ impl Server {
         self.save_days(true);
         self.clients.clear();
         self._warm = None;
+        self.weight_preview = None;
         self.looks.clear();
         self.status_schema = std::ptr::null();
         self.env = None;
@@ -1049,6 +1054,11 @@ impl Handler for Server {
     }
 
     fn after_answer(&mut self, conn: ConnId) -> bool {
+        // Release the private scorer at the first quiet point after the
+        // settings window has stopped asking. Never delay a key to do this.
+        if self.weight_preview.as_ref().is_some_and(|(last, _)| last.elapsed() > Duration::from_secs(30)) {
+            self.weight_preview = None;
+        }
         let Some((&id, c)) = self.clients.iter_mut().find(|(_, c)| c.conn == conn && c.unprepared) else {
             self.save_days(false);
             return false;

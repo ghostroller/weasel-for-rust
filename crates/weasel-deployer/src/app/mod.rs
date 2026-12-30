@@ -15,6 +15,7 @@ mod look;
 mod mind;
 mod parts;
 mod typing;
+mod weights;
 
 use crate::context::Context;
 use crate::control::Control;
@@ -43,16 +44,17 @@ pub enum Page {
     Type,
     Learn,
     Mind,
+    Weights,
     Backup,
 }
 impl Page {
-    pub const ALL: [Page; 5] = [Page::Look, Page::Type, Page::Learn, Page::Mind, Page::Backup];
+    pub const ALL: [Page; 6] = [Page::Look, Page::Type, Page::Learn, Page::Mind, Page::Weights, Page::Backup];
     /// As the command line says it.
     pub fn from_name(name: &str) -> Option<Page> {
         Page::ALL.into_iter().find(|p| p.name().eq_ignore_ascii_case(name))
     }
     pub fn name(self) -> &'static str {
-        ["look", "type", "learn", "mind", "backup"][self as usize]
+        ["look", "type", "learn", "mind", "weights", "backup"][self as usize]
     }
     const fn sign(self) -> (Icon, Label) {
         match self {
@@ -60,6 +62,7 @@ impl Page {
             Page::Type => (Icon::Keyboard, Label::new("输入", "輸入", "Typing")),
             Page::Learn => (Icon::GraduationCap, Label::new("学习", "學習", "Learn")),
             Page::Mind => (Icon::Brain, Label::new("AI", "AI", "AI")),
+            Page::Weights => (Icon::Layers, Label::new("权重", "權重", "Weights")),
             Page::Backup => (Icon::Archive, Label::new("备份", "備份", "Backup")),
         }
     }
@@ -69,6 +72,7 @@ impl Page {
             Page::Type => Label::new("用哪种方案打字，按哪个键切换中英文", "用哪種方案打字，按哪個鍵切換中英文", "The way to type, and the keys that switch between Chinese and English"),
             Page::Learn => Label::new("学你写过的文章，里面的词和术语以后更好打。文章只留在这台电脑上", "學你寫過的文章，裏面的詞和術語以後更好打。文章只留在這台電腦上", "Words of your own documents become easier to type. The documents stay on this computer"),
             Page::Mind => Label::new("AI 先看光标前面的字，再决定哪个词排第一。全在这台电脑上算，不上网", "AI 先看游標前面的字，再決定哪個詞排第一。全在這台電腦上算，不上網", "AI reads what is before the caret and decides which word comes first. All on this computer"),
+            Page::Weights => Label::new("调整 AI 拼音的候选顺序。输入的字母完全匹配时，正分让词靠前，负分让词靠后", "調整 AI 拼音的候選順序。輸入的字母完全匹配時，正分讓詞靠前，負分讓詞靠後", "Adjust AI Pinyin for an exact input. Positive scores raise a candidate, negative scores lower it."),
             Page::Backup => Label::new("词库、习惯和设置存成一个文件夹，换电脑时带走", "詞庫、習慣和設置存成一個資料夾，換電腦時帶走", "Your words, habits and settings as one folder, for the next computer"),
         }
     }
@@ -116,6 +120,7 @@ pub struct App {
     busy: bool,
     pub(crate) mind: mind::Mind,
     pub(crate) learn: learn::Learn,
+    weights: weights::Weights,
     pub(crate) dragging: bool,
     pub(crate) window: HWND,
     /// Something was changed that has not been written yet, because the mouse is still on it.
@@ -146,6 +151,7 @@ impl App {
             busy: false,
             mind: Default::default(),
             learn: Default::default(),
+            weights: Default::default(),
             dragging: false,
             window: HWND::default(),
             held: false,
@@ -153,6 +159,9 @@ impl App {
         }
     }
     pub fn open_page(&mut self, page: Page) {
+        if page == Page::Weights && page != self.page {
+            self.weights.revisit();
+        }
         (self.page, self.since, self.above, self.scroll) = (page, -1.0, None, 0.0);
     }
     pub(crate) fn dark(&self) -> bool {
@@ -183,6 +192,9 @@ impl App {
     pub(crate) fn commit(&mut self) {
         self.held = false;
         self.control.save();
+        self.apply_pending();
+    }
+    fn apply_pending(&mut self) {
         if let Some(effect) = self.control.waiting.take() {
             self.work.add(Job::Apply(effect));
         }
@@ -349,6 +361,7 @@ impl Scene for App {
             Page::Type => self.type_page(ui),
             Page::Learn => self.learn_page(ui),
             Page::Mind => self.mind_page(ui),
+            Page::Weights => self.weights_page(ui),
             Page::Backup => self.backup_page(ui),
         }
         ui.p.opacity = 1.0;
@@ -363,6 +376,7 @@ impl Scene for App {
         if ui.input.keys.contains(&Key::Escape) {
             match self.above.take() {
                 Some(_) => ui.more(),
+                None if self.page == Page::Weights && self.weights.cancel() => ui.more(),
                 None => commands.push(Command::Close),
             }
         }
@@ -388,7 +402,11 @@ impl Scene for App {
         match Page::from_name(text) {
             Some(p) => self.open_page(p),
             // somebody else has changed a setting
-            None => self.control = Control::open(&self.ctx),
+            None => {
+                self.control = Control::open(&self.ctx);
+                self.weights.reload(&self.control);
+                self.mind = Default::default();
+            }
         }
     }
     fn settings_changed(&mut self) {
@@ -400,12 +418,16 @@ impl Scene for App {
     }
     fn tick(&mut self) -> bool {
         let busy = self.work.is_busy();
+        let restored = std::mem::take(&mut self.work.status.lock().restored);
+        if restored {
+            self.told("reload");
+        }
         let before = self.stats;
         if self.page == Page::Mind {
             self.ask(self.now);
         }
         // once more when it is done
-        std::mem::replace(&mut self.busy, busy) || busy || self.stats != before
+        std::mem::replace(&mut self.busy, busy) || busy || self.stats != before || restored
     }
     fn opened(&mut self, window: HWND) {
         self.window = window;

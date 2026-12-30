@@ -9,10 +9,13 @@
 //! | `look` | reads weasel.yaml again; the next key of every program shows the new look |
 //! | `stats` | `keys`, `microseconds` (all keys together), `chosen`, `lifted` (see `Tally`), `network` (1 if there is one), `today` and `all` (characters typed), `week` (the last seven days, today last) |
 //! | `think` text letters | for each word that would come first with or without the network: text, score, score without it |
+//! | `weights` letters | `weights`, count, then rows of text and AI score before manual changes, or `disabled` |
 //! | `menu` | shows the menu beside the mouse; with x and y, there |
 use crate::answer::utf16;
 use crate::server::{MenuState, Server};
+use rime_config::candidate_weights::{valid_code, valid_text};
 use rime_core::env::Env;
+use rime_core::gear::script::WeightPreview;
 use rime_core::key::KeyEvent;
 use rime_core::session::{MenuView, Session};
 use rime_core::sym;
@@ -26,8 +29,12 @@ use weasel_ipc::types::{CandidateInfo, Text};
 const LIFTED: &str = "✦";
 /// So many words of each kind are told by `think`.
 const TOLD: usize = 6;
-/// Letters that `think` takes; more would keep the user waiting.
+/// Letters that `think` and `weights` take; more would keep the user waiting.
 const LETTERS: usize = 40;
+/// Keep complete rows within the client's first 16 KiB response buffer.
+/// Call replies use 4 bytes each for the result and string length, plus flags.
+const WEIGHT_UNITS: usize = (16 * 1024 - 9) / 2;
+const WEIGHT_ROWS: usize = 200;
 const SCRIPTS: [&str; 4] = ["zh_hans", "zh_hant", "zh_hant_hk", "zh_hant_tw"];
 
 /// Marks the first word if the network has brought it there.
@@ -76,6 +83,16 @@ impl Server {
                 ))
             }
             ("think", Some(before), Some(letters)) => self.think(before, letters),
+            ("weights", Some(letters), None) if letters.len() <= LETTERS && valid_code(letters) => {
+                if self.weight_preview.is_none() {
+                    let Some(preview) = WeightPreview::new(self.env()?) else { return Some("disabled\n".into()) };
+                    self.weight_preview = Some((Instant::now(), preview));
+                }
+                let (last, preview) = self.weight_preview.as_mut()?;
+                let answer = weight_rows(preview.scores(letters));
+                *last = Instant::now();
+                Some(answer)
+            }
             ("menu", None, None) => {
                 let mut p = Default::default();
                 let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) };
@@ -134,5 +151,46 @@ impl Server {
             let _ = writeln!(out, "{}\t{:.3}\t{:.3}", list[i].text, list[i].score, list[i].plain);
         }
         Some(out)
+    }
+}
+
+fn weight_rows(mut scores: Vec<(String, f32)>) -> String {
+    scores.retain(|(text, score)| valid_text(text) && score.is_finite());
+    let mut out = format!("weights\t{}\n", scores.len());
+    let mut left = WEIGHT_UNITS - out.len();
+    for (text, score) in scores.into_iter().take(WEIGHT_ROWS) {
+        // Display formatting is lossless for f32, so the editor can reproduce
+        // the final order even if two scores differ by less than 0.001.
+        let row = format!("{text}\t{score}\n");
+        let Some(rest) = left.checked_sub(row.encode_utf16().count()) else { break };
+        left = rest;
+        out.push_str(&row);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_preserves_scores_and_reports_the_untruncated_count() {
+        let scores = (0..220).map(|i| (format!("词{i}"), -1.234_567_8 - i as f32)).collect();
+        let reply = weight_rows(scores);
+        let mut lines = reply.lines();
+        assert_eq!(lines.next(), Some("weights\t220"));
+        let rows: Vec<_> = lines.collect();
+        assert_eq!(rows.len(), WEIGHT_ROWS);
+        assert_eq!(rows[0].split_once('\t').unwrap().1.parse::<f32>().unwrap(), -1.234_567_8);
+        assert!(rows[199].starts_with("词199\t"));
+    }
+
+    #[test]
+    fn preview_sends_only_valid_complete_rows_that_fit_in_utf16() {
+        let scores = vec![
+            ("甲\n乙".into(), 1.0), ("invalid".into(), f32::NAN), ("A B".into(), -0.5),
+            ("𠀀".repeat(WEIGHT_UNITS / 2), -2.0),
+        ];
+        assert_eq!(weight_rows(scores), "weights\t2\nA B\t-0.5\n");
     }
 }

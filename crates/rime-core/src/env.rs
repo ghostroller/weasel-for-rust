@@ -222,7 +222,17 @@ impl Env {
         if let Some(c) = self.choosers.borrow().get(&key) {
             return c.clone();
         }
-        let made = self.data_file(&file).ok_or_else(|| "file not found".to_string()).and_then(|path| {
+        let made = self.load_chooser(t, dict, &file);
+        self.choosers.borrow_mut().insert(key, made.clone());
+        made
+    }
+    /// If a typing session uses this model, it may have learned choices not yet on disk.
+    pub(crate) fn live_chooser(&self, model: &str, dict: &Dictionary) -> Option<Rc<RefCell<Chooser>>> {
+        self.choosers.borrow().get(&format!("{model}\n{}", dict.name)).cloned().flatten()
+    }
+    /// A private scorer for previews must not replace a typing session's model context or beam.
+    pub(crate) fn load_chooser(&self, t: &Ticket, dict: &Dictionary, file: &str) -> Option<Rc<RefCell<Chooser>>> {
+        let made = self.data_file(file).ok_or_else(|| "file not found".to_string()).and_then(|path| {
             let habits = self.dirs.user.join(format!("{}.habits", language_component(&dict.name)));
             let mut c = Chooser::new(self.model_loader.borrow()(&path)?, dict, &habits);
             if let Some(file) = t.schema.config.get_string(&t.path("choice/words")) {
@@ -250,9 +260,7 @@ impl Env {
             }
             Ok(Rc::new(RefCell::new(c)))
         });
-        let made = made.map_err(|e| self.log(&format!("language model '{file}': {e}"))).ok();
-        self.choosers.borrow_mut().insert(key, made.clone());
-        made
+        made.map_err(|e| self.log(&format!("language model '{file}': {e}"))).ok()
     }
     pub fn choosers(&self) -> Vec<Rc<RefCell<Chooser>>> {
         self.choosers.borrow().values().flatten().cloned().collect()

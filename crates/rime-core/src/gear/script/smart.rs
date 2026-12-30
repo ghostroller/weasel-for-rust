@@ -17,6 +17,9 @@ use std::rc::Weak;
 use std::time::Duration;
 use word_choice::*;
 
+mod weights;
+pub(super) use weights::CandidateWeights;
+
 /// So many characters before the caret are given to the model, which takes what it can read of them.
 /// More than that, because it can go on where it was only if the beginning stays the same.
 const CONTEXT: usize = 400;
@@ -1095,6 +1098,15 @@ impl Words {
     }
 }
 impl Reading {
+    /// A rule names the original keys, never an inferred spelling or a prefix.
+    fn weights(&self, end: usize) -> Option<&weights::Scores> {
+        let table = &self.syllabifier.shared.candidate_weights;
+        if self.syllabifier.repair.is_some() || table.is_empty() {
+            return None;
+        }
+        table.for_input(self.lookup.borrow().input(), end)
+    }
+
     fn new(lookup: Lookup, syllabifier: Syllabifier, predict: bool) -> Reading {
         let mut l = lookup.borrow_mut();
         l.begin(predict);
@@ -1171,7 +1183,10 @@ impl Reading {
             if first && self.end() != Some(self.total) { (self.total, Vec::new(), Vec::new()) } else { self.collect()? };
         self.below = end;
         c.spent[1] += lap();
-        let unrated = items.split_off(items.len().min(c.rated));
+        let mut unrated = items.split_off(items.len().min(c.rated));
+        if !unrated.is_empty() && let Some(weights) = self.weights(end) {
+            weights.include(&mut items, &mut unrated);
+        }
         // sentences: only few if they are not words
         let best = lines.first().map(|l| l.score);
         let mut others = 0;
@@ -1278,8 +1293,29 @@ impl Smart {
             context,
         })
     }
+    /// Scores in the private preview engine. Even if the active engine has not
+    /// saved its newest choices, borrow them for this single synchronous query.
+    pub(super) fn raw_scores(mut self, live: Option<&RefCell<Chooser>>) -> Vec<(String, f32)> {
+        let chooser = self.chooser.clone();
+        let _learning = live.map(|source| {
+            let mut guard = PreviewLearning { source: source.borrow_mut(), preview: &chooser };
+            guard.exchange();
+            guard
+        });
+        // Unlike a key event, a preview may have no prior letters warmed up.
+        // Allow time to score mixed input on the very first query, too.
+        let mut c = chooser.borrow_mut();
+        c.news = ENOUGH_NEWS;
+        c.guesser.clear();
+        c.set_context(self.context.clone(), false);
+        self.deadline = Some(Instant::now() + Duration::from_millis(50));
+        drop(c);
+        let mut out = Vec::new();
+        self.fill(Some(&mut out));
+        out
+    }
     /// Gets the next words ready. False if there are none.
-    fn fill(&mut self) -> bool {
+    fn fill(&mut self, preview: Option<&mut Vec<(String, f32)>>) -> bool {
         let chooser = self.chooser.clone();
         let c = &mut *chooser.borrow_mut();
         let deadline = *self.deadline.get_or_insert_with(|| c.deadline());
@@ -1355,12 +1391,18 @@ impl Smart {
         }
         own.items.append(&mut meant);
         own.items.sort_by(|a, b| b.score.total_cmp(&a.score));
-        c.lifted = plain.and_then(|p| own.items.first().map(|i| i.hash).filter(|h| *h != p));
-        if let Some(r) = &mut c.reasons {
-            let of = |i: &Item| Reason { text: i.text.to_string(), score: i.score, plain: i.frequency.unwrap_or(-30.0) + i.spelling };
-            *r = own.items.iter().take(200).map(of).collect();
+        if let Some(out) = preview {
+            if own.end == self.len {
+                for i in own.items {
+                    if i.score.is_finite() && self.given.insert(i.hash) {
+                        out.push((i.text.to_string(), i.score));
+                    }
+                }
+            }
+            return true;
         }
-        self.give(c, own);
+        c.lifted = plain.and_then(|p| own.items.first().map(|i| i.hash).filter(|h| *h != p));
+        self.give(c, own, true);
         // the shorter words of a correction are only wanted if it is probably right
         let mut n = 0;
         self.readings.retain(|_| {
@@ -1491,11 +1533,11 @@ impl Smart {
             items
         };
         let end = self.readings[k].syllabifier.typed(words.end);
-        self.give(c, Words { end, items: of(words.items), rest: of(words.rest), ..words });
+        self.give(c, Words { end, items: of(words.items), rest: of(words.rest), ..words }, false);
         true
     }
     /// Makes candidates of words, in this order. `words.end` is meant for what was typed.
-    fn give(&mut self, c: &mut Chooser, words: Words) {
+    fn give(&mut self, c: &mut Chooser, mut words: Words, first: bool) {
         let clock = Instant::now();
         let end = words.end;
         // the best score of each way to read what was typed
@@ -1512,6 +1554,24 @@ impl Smart {
                 let others = (!rest.is_empty()).then(|| Others { typed: best[0].0, meant: best[k].0, rest });
                 let longer = words.items.iter().chain(&words.rest).filter(|i| i.is_longer()).map(|i| i.hash).collect();
                 r.syllabifier.groups.borrow_mut().push(Group { end, place: self.place, words: same, longer, others });
+            }
+        }
+        // Keep the model's original scores and order for learning. Adjust the
+        // complete list of rated words, including corrections and mixed input.
+        if first {
+            let weights = self.readings[0].weights(end);
+            if let Some(w) = weights {
+                w.rank(&mut words.items);
+                // A manual change of leader does not count as a network lift.
+                c.lifted = c.lifted.filter(|&h| words.items.first().is_some_and(|i| i.hash == h));
+            }
+            if let Some(r) = &mut c.reasons {
+                let of = |i: &Item| Reason {
+                    text: i.text.to_string(),
+                    score: weights.map_or(i.score, |w| w.score(i)),
+                    plain: i.frequency.unwrap_or(-30.0) + i.spelling,
+                };
+                *r = words.items.iter().take(200).map(of).collect();
             }
         }
         // the first word of each correction tells what was corrected
@@ -1623,10 +1683,35 @@ impl Smart {
             if let Some((item, end, tell)) = taken {
                 return Some(self.candidate(item, end, tell));
             }
-            if self.rest.is_none() && !self.fill() {
+            if self.rest.is_none() && !self.fill(None) {
                 return None;
             }
         }
+    }
+}
+
+/// The preview and the typing engine each own a model with its own context,
+/// but the latest habits and English counts belong to the typing engine.
+/// Return them on unwind as well. No commits, keystrokes or file writes are
+/// made while they are on loan.
+struct PreviewLearning<'a> {
+    source: std::cell::RefMut<'a, Chooser>,
+    preview: &'a RefCell<Chooser>,
+}
+impl PreviewLearning<'_> {
+    fn exchange(&mut self) {
+        let (a, b) = (&mut *self.source, &mut *self.preview.borrow_mut());
+        std::mem::swap(&mut a.habits, &mut b.habits);
+        std::mem::swap(&mut a.habits.rates, &mut b.habits.rates);
+        if let (Some(x), Some(y)) = (&mut a.words, &mut b.words) {
+            std::mem::swap(x, y);
+            std::mem::swap(&mut x.unknown, &mut y.unknown);
+        }
+    }
+}
+impl Drop for PreviewLearning<'_> {
+    fn drop(&mut self) {
+        self.exchange();
     }
 }
 
