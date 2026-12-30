@@ -10,7 +10,7 @@ use host::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
-use weasel_ipc::{GRID_CAPABLE, ROW_PAGING_CAPABLE, Request};
+use weasel_ipc::{ALIGNED_GRID_CAPABLE, GRID_CAPABLE, ROW_PAGING_CAPABLE, Request};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::TextServices::*;
 use windows::core::*;
@@ -102,7 +102,8 @@ fn a_game_gets_the_candidates_and_we_show_no_window() {
         let mut sent = false;
         for request in h.server.shared.requests() {
             if let Request::ProcessKeyEvent(key) | Request::ProcessKeyEventAfter { key, .. } = request {
-                assert_eq!(key.mask & (GRID_CAPABLE | ROW_PAGING_CAPABLE), 0, "the game owns the candidate list");
+                let caps = GRID_CAPABLE | ROW_PAGING_CAPABLE | ALIGNED_GRID_CAPABLE;
+                assert_eq!(key.mask & caps, 0, "the game owns the candidate list");
                 sent = true;
             }
         }
@@ -203,7 +204,7 @@ fn our_window_comes_back_when_the_program_stops_drawing() {
     {
         h.server.shared.clear();
         assert!(h.press(VK_NEXT));
-        let caps = GRID_CAPABLE | ROW_PAGING_CAPABLE;
+        let caps = GRID_CAPABLE | ROW_PAGING_CAPABLE | ALIGNED_GRID_CAPABLE;
         assert!(h.server.shared.requests().iter().any(|r| matches!(r,
             Request::ProcessKeyEvent(k) if k.keycode == 0xff56 && k.mask == caps
         )));

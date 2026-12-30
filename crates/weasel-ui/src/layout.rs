@@ -111,9 +111,12 @@ pub const fn is_transparent(color: i32) -> bool {
     color as u32 & 0xff00_0000 == 0
 }
 
+pub fn aligned_grid(style: &UIStyle) -> bool {
+    !is_fullscreen(style.layout_type) && style.client_caps & weasel_ipc::types::ALIGNED_GRID != 0
+}
+
 pub fn aligned_vertical(style: &UIStyle) -> bool {
-    style.layout_type == LayoutType::VerticalText
-        && style.client_caps & weasel_ipc::types::ALIGNED_VERTICAL_GRID != 0
+    style.layout_type == LayoutType::VerticalText && aligned_grid(style)
 }
 
 macro_rules! scaled {
@@ -415,7 +418,7 @@ impl<'a> Job<'a> {
             label_on: (style.label_font_point > 0) as i32,
             text_on: (style.font_point > 0) as i32,
             comment_on: (style.comment_font_point > 0) as i32,
-            page_enabled: !aligned_vertical(style) && !is_transparent(style.prevpage_color)
+            page_enabled: !aligned_grid(style) && !is_transparent(style.prevpage_color)
                 && !is_transparent(style.nextpage_color),
             vertical_text: is_vertical_text(style.layout_type),
             bg: Rect::default(),
@@ -432,16 +435,15 @@ impl<'a> Job<'a> {
 
     /// Everything except the full-screen wrapper.
     fn plain(&mut self) {
-        if matches!(self.style.layout_type, LayoutType::Horizontal | LayoutType::VerticalText)
-            && self.n > 0
-            && let Some(grid) = self.ctx.cinfo.grid
-        {
-            if self.vertical_text {
-                self.vertical_grid(grid);
-            } else {
-                self.grid(grid);
+        if self.n > 0 && let Some(grid) = self.ctx.cinfo.grid {
+            match self.style.layout_type {
+                LayoutType::VerticalText => return self.vertical_grid(grid),
+                LayoutType::Vertical | LayoutType::Horizontal if aligned_grid(self.style) => {
+                    return self.aligned_grid(grid);
+                }
+                LayoutType::Horizontal => return self.grid(grid),
+                _ => {}
             }
-            return;
         }
         match self.style.layout_type {
             LayoutType::Vertical | LayoutType::VerticalFullscreen => self.vertical(),
@@ -1796,6 +1798,104 @@ mod tests {
             let short = grid.shortened[i].as_ref().unwrap();
             assert!(String::from_utf16(short).unwrap().ends_with('…'));
             assert!(c.text.right <= c.rect.right && c.rect.right < l.next_page.left);
+        }
+    }
+
+    fn aligned_page(page: usize, n: usize, selected: usize) -> Context {
+        let mut ctx = content();
+        let grid = weasel_ipc::CandidateGrid {
+            first_row: page as u32, columns: page as u32, expanded: n > page, token: 1,
+        };
+        let info = &mut ctx.cinfo;
+        info.grid = Some(grid);
+        info.current_page = i32::from(grid.expanded);
+        info.highlighted = selected as i32;
+        info.candies.resize(n, Text::new(w("字")));
+        info.labels = vec![Text::default(); n];
+        for (i, l) in info.labels[grid.row(selected, n)].iter_mut().enumerate() {
+            *l = Text::new(w(&((i + 1) % 10).to_string()));
+        }
+        ctx
+    }
+
+    #[test]
+    fn aligned_pages_keep_the_first_strip_and_stable_hit_targets() {
+        for layout in [LayoutType::Vertical, LayoutType::Horizontal] {
+            let mut s = style(layout);
+            s.client_caps = INLINE_PREEDIT_CAPABLE | weasel_ipc::ALIGNED_GRID;
+            s.prevpage_color = -1;
+            s.nextpage_color = -1;
+            s.hilited_mark_color = -1;
+            let screen = Screen { scale: 1.75, ..SCREEN };
+            for (page, inline) in [(5, false), (10, true), (12, false)] {
+                s.inline_preedit = inline;
+                let n = 2 * page + 2;
+                let draw = |n, i| lay_out(&s, &aligned_page(page, n, i), &composing(), &screen);
+                let strip = draw(page, 0);
+                let open = draw(n, 0);
+                assert_eq!(strip.candidates, open.candidates[..page]);
+                assert_eq!(strip.preedit.is_null(), inline);
+                assert!(!open.candidates[1].comment.is_null());
+                for i in [0, page + 1, n - 1] {
+                    let l = draw(n, i);
+                    assert_eq!(l.size, open.size);
+                    assert!(l.prev_page.is_null() && l.next_page.is_null());
+                    assert_eq!(l.grid.unwrap().separators.len(), usize::from(i / page != 1));
+                    for (j, c) in l.candidates.iter().enumerate() {
+                        assert_eq!(c.rect, open.candidates[j].rect);
+                        assert_eq!(c.text, open.candidates[j].text);
+                        assert_eq!(!c.label.is_null(), j / page == i / page);
+                        let first = strip.candidates[j % page].rect;
+                        let head = l.candidates[j / page * page].rect;
+                        if layout == LayoutType::Vertical {
+                            assert_eq!((c.rect.top, c.rect.left), (first.top, head.left));
+                            if j >= page {
+                                assert!(c.rect.left >= l.candidates[j - page].rect.right + 2 * l.px.hilite_padding_x);
+                            }
+                        } else {
+                            assert_eq!((c.rect.left, c.rect.top), (first.left, head.top));
+                            if j >= page {
+                                assert!(c.rect.top >= l.candidates[j - page].rect.bottom + 2 * l.px.hilite_padding_y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_vertical_list_can_place_shortcuts_on_the_right() {
+        let mut s = style(LayoutType::Vertical);
+        s.client_caps = weasel_ipc::ALIGNED_GRID;
+        s.vertical_right_to_left = true;
+        let l = lay_out(&s, &aligned_page(5, 12, 1), &composing(), &SCREEN);
+        let c = l.candidates[1];
+        assert_eq!(c.label.right, c.rect.right);
+        assert!(c.text.right < c.label.left && c.comment.right < c.text.left);
+        assert!(l.candidates[5].rect.left > c.rect.right);
+        assert!(l.candidates[5].label.is_null());
+    }
+
+    #[test]
+    fn aligned_pages_fit_small_work_areas_and_shorten_only_the_display_text() {
+        let screen = Screen { scale: 2.0, work_area: rc(-480, 0, 0, 340), ..SCREEN };
+        for layout in [LayoutType::Vertical, LayoutType::Horizontal] {
+            let mut s = style(layout);
+            s.client_caps = weasel_ipc::ALIGNED_GRID;
+            s.min_height = 600;
+            let mut ctx = aligned_page(10, 24, 10);
+            let long = "𠮷野家".repeat(80);
+            ctx.cinfo.candies[10] = Text::new(w(&long));
+            let l = lay_out(&s, &ctx, &composing(), &screen);
+            assert!(l.size.cx <= screen.work_area.width() && l.size.cy <= screen.work_area.height());
+            let short = l.grid.unwrap().shortened[10].clone().unwrap();
+            assert!(String::from_utf16(&short).unwrap().ends_with('…'));
+            assert_eq!(ctx.cinfo.candies[10].str, w(&long));
+            for c in &l.candidates {
+                assert!(c.rect.top >= l.preedit.bottom && c.rect.bottom <= l.content.bottom);
+                assert!(c.text.width() > 0 && c.text.left >= c.rect.left && c.text.right <= c.rect.right);
+            }
         }
     }
 

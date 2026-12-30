@@ -612,7 +612,9 @@ impl Server {
 
     fn grid_action(&mut self, id: u32, token: u32, action: GridAction) -> Response {
         let Some(c) = self.clients.get_mut(&id) else { return Response::default() };
-        if !self.expand_on_page || !matches!(c.style.layout_type, LayoutType::Horizontal | LayoutType::VerticalText) {
+        if !self.expand_on_page
+            || !matches!(c.style.layout_type, LayoutType::Vertical | LayoutType::Horizontal | LayoutType::VerticalText)
+        {
             return Response::default();
         }
         let done = c.grid.action(&c.session, token, action);
@@ -751,17 +753,20 @@ impl Server {
         }
         answer.status = Some(status);
         answer.inline_preedit = c.style.inline_preedit;
-        let layout = if self.expanded_horizontal && grid.is_some_and(|g| g.expanded) {
+        let layout = if c.style.layout_type == LayoutType::VerticalText
+            && self.expanded_horizontal
+            && grid.is_some_and(|g| g.expanded)
+        {
             LayoutType::Horizontal
         } else {
             c.style.layout_type
         };
-        let aligned = c.grid.aligned_vertical();
+        let aligned = c.grid.aligned_style(grid.is_some());
         if c.synced != Some((layout, aligned)) {
             // Keep panel-only flags out of the cached schema look and notification tips.
             let mut style = UIStyle { layout_type: layout, ..c.style.clone() };
             if aligned {
-                style.client_caps |= ALIGNED_VERTICAL_GRID;
+                style.client_caps |= ALIGNED_GRID;
             }
             answer.style = Some(Box::new(style));
             c.synced = Some((layout, aligned));

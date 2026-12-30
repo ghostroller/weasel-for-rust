@@ -194,3 +194,34 @@ fn change_direction_and_paging_without_changing_the_palette() {
     assert_nord(&ctx);
     clean_up(&ctx);
 }
+
+#[test]
+fn list_and_row_can_preview_paging_without_touching_the_upright_preference() {
+    let ctx = personal_look("appearance_grids");
+    let mut app = App::new(&ctx, UiLang::Hans, Page::Look);
+    let mut still = Still::new("zh-cn");
+    still.wait(&mut app, &Input::default(), 1.0, 0.4);
+    let stage = |s: &Still| {
+        s.pixels.chunks_exact(s.size.0 as usize).skip(120).take(160)
+            .flat_map(|row| row[145..880].iter().copied()).collect::<Vec<_>>()
+    };
+    let patch = ctx.dirs.user.join("weasel.custom.yaml");
+    for (x, layout, direction) in [(180.0, "vertical", "向右"), (325.0, "horizontal", "向下")] {
+        still.click(&mut app, x, 441.0, 1.0);
+        assert!(still.hint(&mut app, 175.0, 318.0, 1.0).unwrap().contains(direction));
+        let c = Control::open(&ctx);
+        assert_eq!(c.get("look.layout").as_deref(), Some(layout));
+        assert!(c.is_on("look.expand") && !c.is_on("look.expanded_horizontal"));
+        let before = fs::read(&patch).unwrap();
+        still.wait(&mut app, &Input::default(), 1.0, 0.2);
+        let expanded = stage(&still);
+        for folded in [true, false] {
+            still.click(&mut app, 335.0, 318.0, 1.0);
+            still.wait(&mut app, &Input::default(), 1.0, 0.2);
+            assert_eq!(stage(&still) != expanded, folded, "{layout}");
+            assert_eq!(fs::read(&patch).unwrap(), before);
+        }
+    }
+    drop(app);
+    clean_up(&ctx);
+}

@@ -23,17 +23,18 @@ fn main() {
     std::fs::create_dir_all(&out).unwrap();
     let mut press = |keycode, mask| c.process_key_event(KeyEvent { keycode, mask }).unwrap();
     let first = keys.chars().map(|ch| press(ch as u32, 0)).last().unwrap();
-    let mut send = |code| press(code, GRID_CAPABLE | ROW_PAGING_CAPABLE);
+    let mut send = |code| press(code, GRID_CAPABLE | ROW_PAGING_CAPABLE | ALIGNED_GRID_CAPABLE);
+    let along = if style.layout_type == LayoutType::Vertical { 0xff54 } else { 0xff53 };
     let mut off = Offscreen::new();
     let view = View { dpi, ..View::default() };
     for (name, mut r) in [
         ("original", first), ("compact", send(0)), ("expanded", send(0xff56)),
         ("second", send(0xff56)), ("third", send(0xff56)), ("fourth", send(0xff56)),
         ("fifth", send(0xff56)), ("scrolled", send(0xff56)), ("collapsed", send(0xff1b)),
-        // Check the two ends of the row band as the selection moves across it.
+        // Check the two ends of the numbered band (top and bottom for columns).
         ("reopened", send(0xff56)), ("left", send(0xff56)),
-        ("middle", (0..5).map(|_| send(0xff53)).last().unwrap()),
-        ("right", (0..4).map(|_| send(0xff53)).last().unwrap()),
+        ("middle", (0..5).map(|_| send(along)).last().unwrap()),
+        ("right", (0..4).map(|_| send(along)).last().unwrap()),
     ] {
         if let Some(s) = r.style.take() {
             style = s;

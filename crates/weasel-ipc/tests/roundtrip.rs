@@ -177,8 +177,9 @@ const N: KeyEvent = KeyEvent { keycode: 'n' as u32, mask: 0 };
 #[test]
 fn grid_capabilities_preserve_v1_key_messages_and_modifiers() {
     let mut out = codec::Writer::default();
-    // v1 clients, the first horizontal-only grid DLL, and the row-paging DLL.
-    for caps in [0, GRID_CAPABLE, GRID_CAPABLE | ROW_PAGING_CAPABLE] {
+    // v1 clients, then each generation of the grid DLL.
+    let paging = GRID_CAPABLE | ROW_PAGING_CAPABLE;
+    for caps in [0, GRID_CAPABLE, paging, paging | ALIGNED_GRID_CAPABLE] {
         for modifiers in [0, 0x4001, 0xffff] {
             let key = KeyEvent { keycode: 0xff56, mask: caps | modifiers };
             assert_eq!(expand_modifiers(key.mask), expand_modifiers(modifiers));

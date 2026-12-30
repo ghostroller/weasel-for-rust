@@ -425,6 +425,59 @@ fn vertical_text_grid_in_both_column_orders() {
 }
 
 #[test]
+fn aligned_rows_and_columns_keep_clicks_and_numbers_together_above_the_caret() {
+    let work = work_area();
+    for layout_type in [LayoutType::Vertical, LayoutType::Horizontal] {
+        let mut s = Stage::styled(UIStyle {
+            layout_type,
+            client_caps: INLINE_PREEDIT_CAPABLE | ALIGNED_GRID,
+            vertical_auto_reverse: true,
+            label_text_format: w("%s"),
+            hilite_spacing: 5,
+            candidate_spacing: 12,
+            ..grid_style()
+        });
+        s.ui.update_input_position(caret(work.right - 5, work.bottom - 30));
+        let grid = CandidateGrid { first_row: 10, columns: 10, expanded: false, token: 1 };
+        let mut compact = page(&PLAIN.repeat(2), 0);
+        compact.cinfo.grid = Some(grid);
+        s.show(&compact);
+        let wheel = |next| UiEvent { scroll_next: Some(next), ..UiEvent::default() };
+        s.send(WM_MOUSEWHEEL, usize::from(-120i16 as u16) << 16, s.candidate(0));
+        assert_eq!(s.take(), [wheel(true)]);
+
+        let mut ctx = page(&PLAIN.repeat(6)[..24], 0);
+        ctx.cinfo.current_page = 1;
+        ctx.cinfo.grid = Some(CandidateGrid { expanded: true, token: 2, ..grid });
+        numbered_row(&mut ctx, 0..10, 0);
+        s.show(&ctx);
+        let (x, y) = s.place();
+        assert!(x >= work.left && x + s.size().0 <= work.right);
+        assert!(y >= work.top && y + s.size().1 <= work.bottom - 30);
+        assert_eq!(s.rect(PREV), RECT::default());
+        assert_eq!(s.rect(NEXT), RECT::default());
+        let (x0, y0) = s.candidate(0);
+        if layout_type == LayoutType::Vertical {
+            assert_eq!(s.candidate(9).0, x0);
+            assert_eq!(s.candidate(20).1, y0);
+            assert!(s.candidate(9).1 > y0 && s.candidate(20).0 > x0);
+        } else {
+            assert_eq!(s.candidate(9).1, y0);
+            assert_eq!(s.candidate(20).0, x0);
+            assert!(s.candidate(9).0 > x0 && s.candidate(20).1 > y0);
+        }
+        assert_eq!(s.send(WM_MOUSEACTIVATE, 0, s.candidate(0)).0, MA_NOACTIVATE as isize);
+        for index in [19, 20, 23, 0, 9] {
+            let start = index / 10 * 10;
+            choose_after_hover(&mut s, &mut ctx, start..(start + 10).min(24), index);
+        }
+        s.send(WM_MOUSEWHEEL, 120 << 16, s.candidate(23));
+        assert_eq!(s.take(), [wheel(false)]);
+        assert_ne!(unsafe { GetFocus() }, s.ui.hwnd());
+    }
+}
+
+#[test]
 fn aligned_vertical_grid_uses_three_rows_and_no_arrows() {
     let work = work_area();
     let wheel = |down| UiEvent { scroll_next: Some(down), ..UiEvent::default() };

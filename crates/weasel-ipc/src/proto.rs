@@ -12,6 +12,9 @@ pub const GRID_CAPABLE: u32 = 1 << 16;
 /// Sent together with GRID_CAPABLE for horizontal and vertical grids
 /// that scroll by row and number only the active row.
 pub const ROW_PAGING_CAPABLE: u32 = 1 << 17;
+/// The frontend can keep ordinary horizontal and vertical lists in their
+/// native orientation, showing one full schema page per row or column.
+pub const ALIGNED_GRID_CAPABLE: u32 = 1 << 18;
 
 /// Indices are relative to the displayed grid, never to the engine page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

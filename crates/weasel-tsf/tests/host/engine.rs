@@ -39,7 +39,7 @@ impl Shared {
             .filter_map(|(_, r)| match r {
                 Request::ProcessKeyEvent(k) | Request::ProcessKeyEventAfter { key: k, .. } => {
                     // The frontend's capabilities are not keyboard modifiers.
-                    Some((k.keycode, k.mask & !(GRID_CAPABLE | ROW_PAGING_CAPABLE)))
+                    Some((k.keycode, k.mask & !(GRID_CAPABLE | ROW_PAGING_CAPABLE | ALIGNED_GRID_CAPABLE)))
                 }
                 _ => None,
             })

@@ -655,13 +655,13 @@ fn a_queued_click_cannot_select_from_the_next_short_list() {
 #[test]
 #[cfg(feature = "ui")]
 fn grid_mouse_events_belong_to_the_displayed_list() {
-    use weasel_ipc::{GRID_CAPABLE, GridAction, ROW_PAGING_CAPABLE};
+    use weasel_ipc::{ALIGNED_GRID_CAPABLE, GRID_CAPABLE, GridAction, ROW_PAGING_CAPABLE};
     let h = Host::with(|s| s.shared.grid_token.store(10, Relaxed));
     let server = &h.server.shared;
     let event = UiEvent::default();
     h.keys("n");
     assert!(h.press(VK_NEXT));
-    let caps = GRID_CAPABLE | ROW_PAGING_CAPABLE;
+    let caps = GRID_CAPABLE | ROW_PAGING_CAPABLE | ALIGNED_GRID_CAPABLE;
     for mask in [caps, caps | engine::RELEASE] {
         assert!(server.requests().iter().any(|r| matches!(r,
             Request::ProcessKeyEvent(k) if k.keycode == 0xff56 && k.mask == mask

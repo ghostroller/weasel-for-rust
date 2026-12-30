@@ -7,7 +7,7 @@
 use crate::geom::Rect;
 use crate::icon::StatusIcon;
 use crate::layout::{
-    Font, Layout, Parts, RoundInfo, aligned_vertical, format_label, is_transparent, is_vertical_text, scale_px,
+    Font, Layout, Parts, RoundInfo, aligned_grid, format_label, is_transparent, is_vertical_text, scale_px,
 };
 use weasel_ipc::types::{Context, LayoutType, Status, Text, UIStyle};
 
@@ -188,7 +188,7 @@ impl Scene<'_> {
         let n = layout.candidates.len();
         let background =
             if style.inline_preedit { n > 0 || has_aux } else { !ctx.is_empty() };
-        if background && n > 0 && aligned_vertical(style) {
+        if background && n > 0 && aligned_grid(style) {
             self.aligned_background(canvas);
         } else if background {
             let look = Look {
@@ -217,11 +217,20 @@ impl Scene<'_> {
                     style.label_text_color
                 };
                 let rule = half_alpha(half_alpha(half_alpha(ink)));
-                let rule = if aligned_vertical(style) { half_alpha(rule) } else { rule };
+                let rule = if aligned_grid(style) { half_alpha(rule) } else { rule };
                 let line = |canvas: &mut dyn Canvas, rc| canvas.fill(rc, 0, rule, &RoundInfo::default());
-                for &y in &grid.separators {
+                if style.layout_type == LayoutType::Vertical {
+                    // Separate columns below the shared preedit and auxiliary text.
+                    let top = layout.candidates[0].rect.top;
+                    let bottom = layout.candidates.iter().map(|c| c.rect.bottom).max().unwrap_or(top);
+                    for &x in &grid.separators {
+                        line(canvas, Rect::new(x, top, x + 1, bottom));
+                    }
+                } else {
                     let edge = layout.margin_x + layout.offset_x;
-                    line(canvas, Rect::new(edge, y, layout.size.cx - edge, y + 1));
+                    for &y in &grid.separators {
+                        line(canvas, Rect::new(edge, y, layout.size.cx - edge, y + 1));
+                    }
                 }
                 for (rc, down, color) in [
                     (layout.prev_page, false, style.prevpage_color),
@@ -291,20 +300,23 @@ impl Scene<'_> {
         let n = layout.candidates.len();
         let current = highlighted(self.ctx, n);
         let hover = self.hover.filter(|&i| i < n);
-        let aligned = aligned_vertical(style);
+        let aligned = aligned_grid(style);
         let radius = if aligned { scale_px(6, self.scale) } else { layout.px.round_corner } as f32;
         let box_of = |i: usize| candidate_box(layout, self.reversal, i);
-        // Use the same painted edges for the selection and both ends of the
-        // numbered row. Keep the full column for hit testing, text and marker.
-        let inset = if aligned {
-            scale_px(2, self.scale).min(layout.px.hilite_padding_x).max(0)
+        // Inset across the text direction. Use the same edges for the selection
+        // and the numbered band, keeping the full hit target for the pointer.
+        let inset = |padding: i32| scale_px(2, self.scale).min(padding).max(0);
+        let (dx, dy) = if !aligned {
+            (0, 0)
+        } else if is_vertical_text(style.layout_type) {
+            (inset(layout.px.hilite_padding_x), 0)
         } else {
-            0
+            (0, inset(layout.px.hilite_padding_y))
         };
         let tile = |i: usize| {
             let rc = box_of(i);
             if current == Some(i) || hover == Some(i) {
-                rc.inflated(-inset, 0)
+                rc.inflated(-dx, -dy)
             } else {
                 rc
             }
@@ -314,13 +326,13 @@ impl Scene<'_> {
         let numbered = info.grid.filter(|g| g.expanded).zip(current).map(|(g, i)| g.row(i, n));
         if let Some(row) = &numbered {
             let (a, b) = (box_of(row.start), box_of(row.end - 1));
-            let rc = Rect::new(a.left.min(b.left), a.top, a.right.max(b.right), a.bottom);
+            let rc = Rect::new(a.left.min(b.left), a.top.min(b.top), a.right.max(b.right), a.bottom.max(b.bottom));
             let ink = if aligned {
                 (style.candidate_text_color & 0xffffff) | 0x0c000000
             } else {
                 half_alpha(half_alpha(half_alpha(half_alpha(style.candidate_text_color))))
             };
-            canvas.fill(rc.inflated(-inset, 0), radius as u32, ink, &RoundInfo::default());
+            canvas.fill(rc.inflated(-dx, -dy), radius as u32, ink, &RoundInfo::default());
         }
 
         // All shadows first, or they would darken the neighbours drawn before them.
@@ -419,13 +431,14 @@ impl Scene<'_> {
         let (area, radius) = if vertical_text {
             let width = length(rc.width(), px.hilite_padding_x);
             let x = rc.left + (rc.width() - width) / 2;
-            // Straddle the top edge of the upright selection, even when pressed.
-            let y = if aligned_vertical(style) { (rc.top - mark_h / 2).max(0) } else { rc.top };
+            // Straddle the leading edge of the aligned selection, even when pressed.
+            let y = if aligned_grid(style) { (rc.top - mark_h / 2).max(0) } else { rc.top };
             (Rect::new(x, y, x + width, y + mark_h), mark_h / 2)
         } else {
             let height = length(rc.height(), px.hilite_padding_y);
             let y = rc.top + (rc.height() - height) / 2;
-            (Rect::new(rc.left, y, rc.left + mark_w, y + height), mark_w / 2)
+            let x = if aligned_grid(style) { (rc.left - mark_w / 2).max(0) } else { rc.left };
+            (Rect::new(x, y, x + mark_w, y + height), mark_w / 2)
         };
         let look = Look {
             radius: radius as f32,
@@ -458,5 +471,5 @@ pub fn is_blank(
 
 /// Only the plain vertical layout reverses its lines.
 pub fn can_reverse(style: &UIStyle) -> bool {
-    style.vertical_auto_reverse && style.layout_type == LayoutType::Vertical
+    style.vertical_auto_reverse && style.layout_type == LayoutType::Vertical && !aligned_grid(style)
 }

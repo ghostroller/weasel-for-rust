@@ -229,11 +229,7 @@ impl App {
             style.client_caps |= weasel_ipc::INLINE_PREEDIT_CAPABLE;
         }
         if let Some(grid) = shown.cinfo.grid {
-            if style.layout_type == weasel_ipc::LayoutType::VerticalText && !c.is_on("look.expanded_horizontal") {
-                style.client_caps |= weasel_ipc::ALIGNED_VERTICAL_GRID;
-            } else if grid.expanded {
-                style.layout_type = weasel_ipc::LayoutType::Horizontal;
-            }
+            look::grid::apply_style(&mut style, c.is_on("look.expanded_horizontal"), grid.expanded);
         }
         let p = Rc::new(self.draw_window(&style, shown, dpi));
         if self.previews.len() > 120 {

@@ -2,16 +2,16 @@
 //! End-to-end test using the real Rust server, a private Rime installation,
 //! a hidden TSF document and the actual candidate window's message handler.
 //! Set WEASEL_GRID_SANDBOX to a disposable folder with data/ and user/,
-//! horizontal or left-to-right vertical text, expandable candidates, and
+//! a supported non-fullscreen layout, expandable candidates, and
 //! a pinyin schema with ] bound to Page_Down.
-//! WEASEL_GRID_ALIGNED=1 requires three aligned rows of vertical text.
+//! WEASEL_GRID_ALIGNED=1 requires three aligned rows or columns.
 //! WEASEL_GRID_MIXED=1 requires a switch from vertical text to horizontal.
 #![cfg(feature = "ui")]
 mod host;
 use host::{Host, project, pump};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
-use weasel_ipc::{ALIGNED_VERTICAL_GRID, Client, LayoutType};
+use weasel_ipc::{ALIGNED_GRID, Client, LayoutType};
 use weasel_tsf::ui::UiEvent;
 use windows::Win32::Foundation::WPARAM;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -81,7 +81,7 @@ fn grid_in_a_tsf_document() {
     let event = UiEvent::default();
     h.keys("shi");
     let layout = h.window.style.borrow().layout_type;
-    assert!(matches!(layout, LayoutType::Horizontal | LayoutType::VerticalText));
+    assert!(matches!(layout, LayoutType::Vertical | LayoutType::Horizontal | LayoutType::VerticalText));
     let first = h.window.candidates();
     let labels = h.window.context.borrow().cinfo.labels.clone();
     let check_numbers = |start: usize, count: usize| {
@@ -98,14 +98,13 @@ fn grid_in_a_tsf_document() {
     let expanded = h.window.candidates();
     assert!(grid().expanded);
     let expanded_layout = h.window.style.borrow().layout_type;
-    let aligned = h.window.style.borrow().client_caps & ALIGNED_VERTICAL_GRID != 0;
+    let aligned = h.window.style.borrow().client_caps & ALIGNED_GRID != 0;
     eprintln!("Expanded layout: {expanded_layout:?}, aligned: {aligned}");
-    if std::env::var("WEASEL_GRID_ALIGNED").as_deref() == Ok("1") {
-        assert!(aligned, "the TSF panel did not receive the aligned vertical style");
+    if layout != LayoutType::VerticalText || std::env::var("WEASEL_GRID_ALIGNED").as_deref() == Ok("1") {
+        assert!(aligned, "the TSF panel did not receive the aligned style");
     }
     if aligned {
-        assert_eq!(layout, LayoutType::VerticalText);
-        assert_eq!(expanded_layout, LayoutType::VerticalText);
+        assert_eq!(expanded_layout, layout);
     }
     if std::env::var("WEASEL_GRID_MIXED").as_deref() == Ok("1") {
         assert!(!aligned);
@@ -159,9 +158,14 @@ fn grid_in_a_tsf_document() {
     assert!(h.press(VK_PRIOR));
     assert_eq!(h.window.candidates(), expanded);
     check_numbers(0, first.len());
-    assert!(h.press(VK_DOWN));
+    let (next_group, next_item) = match expanded_layout {
+        LayoutType::Vertical => (VK_RIGHT, VK_DOWN),
+        LayoutType::VerticalText if !h.window.style.borrow().vertical_text_left_to_right => (VK_DOWN, VK_LEFT),
+        _ => (VK_DOWN, VK_RIGHT),
+    };
+    assert!(h.press(next_group));
     assert_eq!(highlighted(), first.len());
-    assert!(h.press(VK_RIGHT));
+    assert!(h.press(next_item));
     assert_eq!(highlighted(), first.len() + 1);
     check_numbers(first.len(), cols);
     assert!(h.press(VK_ESCAPE));
@@ -224,7 +228,7 @@ fn grid_in_a_tsf_document() {
     for _ in 0..6 {
         assert!(h.press(VK_NEXT));
     }
-    assert!(h.press(VK_RIGHT));
+    assert!(h.press(next_item));
     let deep = h.window.candidates()[highlighted()].clone();
     assert_eq!(highlighted(), bottom + 1);
     check_numbers(bottom, cols);

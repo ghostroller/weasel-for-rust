@@ -1,28 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! A panel belongs to one session and one segment. The engine uses absolute
 //! indices, the panel uses visible indices, and selection keys address one row.
+//! In ordinary vertical lists a logical row is displayed as a column.
 use rime_core::composition::Menu;
 use rime_core::key::*;
 use rime_core::session::{ContextView, Session};
 use std::rc::Weak;
-use weasel_ipc::{CandidateGrid, GRID_CAPABLE, GridAction, LayoutType, ROW_PAGING_CAPABLE, UIStyle};
+use weasel_ipc::{
+    ALIGNED_GRID_CAPABLE, CandidateGrid, GRID_CAPABLE, GridAction, LayoutType, ROW_PAGING_CAPABLE, UIStyle,
+};
 
-const VERTICAL_ROWS: usize = 3;
+const ALIGNED_ROWS: usize = 3;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Layout {
     #[default]
     Disabled,
+    Upright { rtl: bool },
+    SwitchToHorizontal,
+    Horizontal { fits: bool },
+    Vertical,
+}
+
+/// Resolved for the DLL that actually owns the candidate window.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Disabled,
     Standard,
-    AlignedVertical {
-        rtl: bool,
-    },
+    Aligned,
 }
 
 #[derive(Default)]
 pub(crate) struct Grid {
     layout: Layout,
-    enabled: bool,
+    mode: Mode,
     menu: Option<Weak<Menu>>,
     token: u32,
     first: usize,
@@ -38,17 +50,14 @@ impl Grid {
     /// The schema and the configured presentation determine the geometry.
     /// The host still has to opt in separately on each key.
     pub fn configure(&mut self, s: &Session, style: &UIStyle, expand_on_page: bool, expanded_horizontal: bool) {
+        // Respect the panel's 100-item limit without truncating a schema row.
+        let fits = s.schema().page_size <= 100 / ALIGNED_ROWS;
         let layout = match style.layout_type {
             _ if !expand_on_page => Layout::Disabled,
-            LayoutType::VerticalText if !expanded_horizontal => {
-                // Respect the panel's 100-item limit without truncating a schema row.
-                if s.schema().page_size <= 100 / VERTICAL_ROWS {
-                    Layout::AlignedVertical { rtl: !style.vertical_text_left_to_right }
-                } else {
-                    Layout::Disabled
-                }
-            }
-            LayoutType::Horizontal | LayoutType::VerticalText => Layout::Standard,
+            LayoutType::VerticalText if expanded_horizontal => Layout::SwitchToHorizontal,
+            LayoutType::VerticalText if fits => Layout::Upright { rtl: !style.vertical_text_left_to_right },
+            LayoutType::Horizontal => Layout::Horizontal { fits },
+            LayoutType::Vertical if fits => Layout::Vertical,
             _ => Layout::Disabled,
         };
         if self.layout != layout {
@@ -57,16 +66,32 @@ impl Grid {
         }
     }
 
-    pub fn aligned_vertical(&self) -> bool {
-        matches!(self.layout, Layout::AlignedVertical { .. })
+    // Old row-paging DLLs draw at most six items in each extra horizontal
+    // row and have no grid at all for a vertical list.
+    fn negotiate(&self, capabilities: u32) -> Mode {
+        let required = GRID_CAPABLE | ROW_PAGING_CAPABLE;
+        let aligned = capabilities & ALIGNED_GRID_CAPABLE != 0;
+        match self.layout {
+            _ if capabilities & required != required => Mode::Disabled,
+            Layout::SwitchToHorizontal => Mode::Standard,
+            Layout::Upright { .. } => Mode::Aligned,
+            Layout::Horizontal { .. } if !aligned => Mode::Standard,
+            Layout::Horizontal { fits: true } | Layout::Vertical if aligned => Mode::Aligned,
+            _ => Mode::Disabled,
+        }
+    }
+
+    pub fn aligned_style(&self, has_grid: bool) -> bool {
+        // Keep native single-page lists (including auto-reversal) unchanged.
+        matches!(self.layout, Layout::Upright { .. }) || has_grid && self.mode == Mode::Aligned
     }
 
     fn rows(&self) -> usize {
-        if self.aligned_vertical() { VERTICAL_ROWS } else { 5 }
+        if self.mode == Mode::Aligned { ALIGNED_ROWS } else { 5 }
     }
 
     fn columns(&self) -> usize {
-        if self.aligned_vertical() { self.first } else { self.first.min(6) }
+        if self.mode == Mode::Aligned { self.first } else { self.first.min(6) }
     }
 
     fn row(&self, index: usize) -> usize {
@@ -110,7 +135,7 @@ impl Grid {
             self.fold(s);
         }
         self.invalidate();
-        self.enabled = false;
+        self.mode = Mode::Disabled;
     }
 
     fn fold(&mut self, s: &Session) {
@@ -178,10 +203,15 @@ impl Grid {
     }
 
     #[allow(non_upper_case_globals)] // X11 key names
-    fn navigate(&mut self, s: &Session, code: u32, rtl: bool) -> bool {
-        let code = match code {
-            XK_Left | XK_KP_Left if rtl => XK_Right,
-            XK_Right | XK_KP_Right if rtl => XK_Left,
+    fn navigate(&mut self, s: &Session, code: u32) -> bool {
+        // Map physical directions to the logical row used for paging.
+        let code = match (self.layout, code) {
+            (Layout::Vertical, XK_Up | XK_KP_Up) => XK_Left,
+            (Layout::Vertical, XK_Down | XK_KP_Down) => XK_Right,
+            (Layout::Vertical, XK_Left | XK_KP_Left) => XK_Up,
+            (Layout::Vertical, XK_Right | XK_KP_Right) => XK_Down,
+            (Layout::Upright { rtl: true }, XK_Left | XK_KP_Left) => XK_Right,
+            (Layout::Upright { rtl: true }, XK_Right | XK_KP_Right) => XK_Left,
             _ => code,
         };
         let i = self.highlight;
@@ -220,21 +250,15 @@ impl Grid {
     }
 
     pub fn process(&mut self, s: &Session, key: KeyEvent, capabilities: u32) -> bool {
-        // A DLL already loaded by a running program may only know pinned numbers.
-        let required = GRID_CAPABLE | ROW_PAGING_CAPABLE;
-        let enabled = capabilities & required == required && self.layout != Layout::Disabled;
-        if !enabled {
-            if self.enabled {
-                self.reset(s);
-            }
+        let mode = self.negotiate(capabilities);
+        if self.mode != mode {
+            self.reset(s);
+            self.mode = mode;
+        }
+        if mode == Mode::Disabled || !self.current(s) {
             return s.process_key(key);
         }
-        self.enabled = true;
-        if !self.current(s) {
-            return s.process_key(key);
-        }
-        let rtl = matches!(self.layout, Layout::AlignedVertical { rtl: true });
-        if self.top.is_some() && key.modifier & !LOCK == 0 && self.navigate(s, key.keycode, rtl) {
+        if self.top.is_some() && key.modifier & !LOCK == 0 && self.navigate(s, key.keycode) {
             return true;
         }
         // Let the schema decide which keys turn pages, including conditional
@@ -249,7 +273,7 @@ impl Grid {
     }
 
     pub fn view(&mut self, s: &Session) -> (ContextView, Option<CandidateGrid>) {
-        if !self.enabled {
+        if self.mode == Mode::Disabled {
             return (s.context(), None);
         }
         if !self.current(s) {

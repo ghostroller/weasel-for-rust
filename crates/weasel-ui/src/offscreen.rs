@@ -170,7 +170,67 @@ pub(crate) fn numbers(l: &Layout) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use weasel_ipc::{ALIGNED_VERTICAL_GRID, CandidateGrid, INLINE_PREEDIT_CAPABLE, LayoutType, Text, w};
+    use weasel_ipc::{ALIGNED_GRID, ALIGNED_VERTICAL_GRID, CandidateGrid, INLINE_PREEDIT_CAPABLE, LayoutType, Text, w};
+
+    #[test]
+    fn numbered_band_follows_the_full_or_partial_row_or_column() {
+        let _guard = crate::tests::alone();
+        let mut renderer = Offscreen::new();
+        let status = Status { composing: true, ..Status::default() };
+        let mut style = UIStyle {
+            inline_preedit: true,
+            client_caps: INLINE_PREEDIT_CAPABLE | ALIGNED_GRID,
+            font_face: w("Microsoft YaHei"),
+            label_font_face: w("Consolas"),
+            font_point: 12,
+            label_font_point: 10,
+            label_text_format: w("%s"),
+            margin_x: 12,
+            margin_y: 12,
+            candidate_spacing: 12,
+            hilite_padding_x: 6,
+            hilite_padding_y: 6,
+            back_color: -1,
+            candidate_back_color: -1,
+            hilited_candidate_back_color: 0xffaaaaaau32 as i32,
+            hilited_mark_color: 0xffff0000u32 as i32,
+            ..UIStyle::default()
+        };
+        let mut ctx = Context::default();
+        let grid = CandidateGrid { first_row: 10, columns: 10, expanded: true, token: 1 };
+        ctx.cinfo.grid = Some(grid);
+        ctx.cinfo.current_page = 1;
+        ctx.cinfo.candies = vec![Text::new(w("候选")); 24];
+        for layout_type in [LayoutType::Vertical, LayoutType::Horizontal] {
+            style.layout_type = layout_type;
+            for dpi in [96, 120, 144, 168, 192] {
+                let view = View { dpi, ..View::default() };
+                for index in [0, 15, 23] {
+                    let numbered = grid.row(index, 24);
+                    ctx.cinfo.highlighted = index as i32;
+                    ctx.cinfo.labels = vec![Text::default(); 24];
+                    for (i, item) in ctx.cinfo.labels[numbered.clone()].iter_mut().enumerate() {
+                        *item = Text::new(w(&((i + 1) % 10).to_string()));
+                    }
+                    let layout = renderer.layout(&style, &ctx, &status, &view);
+                    let pic = renderer.render(&style, &ctx, &status, &view);
+                    let pixel = |x: i32, y: i32| pic.pixels[y as usize * pic.width + x as usize];
+                    for i in 0..24 {
+                        let hit = paint::candidate_box(&layout, None, i);
+                        let x = (hit.left + hit.right) / 2;
+                        let y = (hit.top + hit.bottom) / 2;
+                        // Transparent text leaves only the band, selection and marker.
+                        let expected = if i == index { 0xffaaaaaa } else if numbered.contains(&i) { 0xfff3f3f3 } else { 0xffffffff };
+                        assert_eq!(pixel(x, y), expected, "{layout_type:?} at {dpi} DPI, index={index}, cell={i}");
+                        if i == index {
+                            assert_eq!(pixel(hit.left - 1, y), 0xff0000ff);
+                            assert_eq!(pixel(hit.left + 1, y), 0xff0000ff);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn biesu_keeps_words_aligned_and_the_comment_visible_as_numbers_move() {

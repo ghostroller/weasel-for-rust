@@ -4,7 +4,8 @@
 use super::parts::*;
 use super::*;
 use crate::control::{COLORS, USUAL_FONT};
-mod grid;
+use weasel_ipc::LayoutType;
+pub(super) mod grid;
 
 /// Sample candidates while 春暖花开 is typed, letter by letter.
 const TYPED: [(&str, [&str; 10]); 14] = [
@@ -48,15 +49,14 @@ impl App {
         ui.p.fill(a, 16.0, Fill::Slant(sky.0, sky.1));
         let inline = self.control.is_on("look.inline");
         let layout = self.control.style(dark, &[]).layout_type;
-        let upright = layout == weasel_ipc::LayoutType::VerticalText;
-        let expandable = upright || layout == weasel_ipc::LayoutType::Horizontal;
+        let expandable = matches!(layout, LayoutType::Vertical | LayoutType::Horizontal | LayoutType::VerticalText);
         let enabled = self.control.is_on("look.expand");
         if expandable && enabled {
-            self.grid_preview(ui, a, dark, inline, upright);
+            self.grid_preview(ui, a, dark, inline, layout);
         } else {
             self.typing_preview(ui, a, dark, inline);
         }
-        self.paging_controls(ui, a, expandable, enabled, upright);
+        self.paging_controls(ui, a, expandable, enabled, layout);
         self.display_controls(ui, a, dark, inline);
     }
 
@@ -119,8 +119,8 @@ impl App {
         self.control.number("look.count").clamp(3, 10) as usize
     }
 
-    fn grid_preview(&mut self, ui: &mut Ui, a: Area, dark: bool, inline: bool, upright: bool) {
-        let aligned = upright && !self.control.is_on("look.expanded_horizontal");
+    fn grid_preview(&mut self, ui: &mut Ui, a: Area, dark: bool, inline: bool, layout: LayoutType) {
+        let aligned = grid::aligned(layout, self.control.is_on("look.expanded_horizontal"));
         let expanded = !self.preview_folded;
         let sample = grid::sample(self.count(), aligned, expanded);
         let page = Area::new(a.x + 22.0, a.y + 12.0, a.w - 44.0, a.h - 68.0);
@@ -138,16 +138,19 @@ impl App {
         }
     }
 
-    fn paging_controls(&mut self, ui: &mut Ui, a: Area, expandable: bool, enabled: bool, upright: bool) {
+    fn paging_controls(&mut self, ui: &mut Ui, a: Area, expandable: bool, enabled: bool, layout: LayoutType) {
+        let upright = layout == LayoutType::VerticalText;
         let t = ui.theme;
         let y = a.y + a.h - 44.0;
         let bar = Area::new(a.x + 16.0, y, 146.0, 32.0);
         ui.p.fill(bar, 16.0, t.card);
         let label = Label::new("翻页展开", "翻頁展開", "Expand");
-        let about = if expandable {
-            Label::new("翻页展开\n首次向下翻页时保留第一排，展开更多候选。", "翻頁展開\n首次向下翻頁時保留第一排，展開更多候選。", "Expand on page down\nKeep the first row and show more candidates.")
+        let about = if layout == LayoutType::Vertical {
+            Label::new("翻页展开\n首次翻页时保留第一列，向右展开更多候选。", "翻頁展開\n首次翻頁時保留第一欄，向右展開更多候選。", "Expand on page down\nKeep the first column and show more candidates to its right.")
+        } else if expandable {
+            Label::new("翻页展开\n首次翻页时保留第一行，向下展开更多候选。", "翻頁展開\n首次翻頁時保留第一行，向下展開更多候選。", "Expand on page down\nKeep the first row and show more candidates below it.")
         } else {
-            Label::new("翻页展开\n切换到横排或直书后生效。", "翻頁展開\n切換到橫排或直書後生效。", "Expand on page down\nApplies to the row and upright layouts.")
+            Label::new("翻页展开\n全屏布局下使用普通翻页。", "翻頁展開\n全螢幕配置下使用一般翻頁。", "Expand on page down\nFull-screen layouts use ordinary paging.")
         };
         let name = Area { w: bar.w - 56.0, ..bar };
         ui.say(name, label.get(self.lang), Type::new(13.0), Align::Center, t.text);
@@ -286,8 +289,10 @@ impl App {
         let scale = ui.p.scale;
         let mut dpi = dpi * scale;
         let mut p = self.preview(name, other, c, dpi);
-        // the shadow around it may be cut off
-        let fit = (a.w * scale / p.width as f32).min(a.h * scale / p.height as f32) * 1.16;
+        // The small tiles can crop a shadow. Keep the whole grid in the stage,
+        // including the first and last numbers of a tall column.
+        let margin = if c.cinfo.grid.is_some() { 1.0 } else { 1.16 };
+        let fit = (a.w * scale / p.width as f32).min(a.h * scale / p.height as f32) * margin;
         if fit < 1.0 {
             dpi *= fit;
             p = self.preview(name, other, c, dpi);

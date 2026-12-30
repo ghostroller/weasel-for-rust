@@ -6,6 +6,7 @@ use rime_core::key::{XK_End, XK_Home, XK_KP_Left, XK_KP_Right, XK_Left, XK_Page_
 use weasel_ipc::*;
 
 const CAPS: u32 = GRID_CAPABLE | ROW_PAGING_CAPABLE;
+const ALIGNED_CAPS: u32 = CAPS | ALIGNED_GRID_CAPABLE;
 const VERTICAL: &str = "vertical_text: true\n  vertical_text_left_to_right: true\n  expanded_horizontal: false";
 
 fn site(name: &str) -> Site {
@@ -83,10 +84,17 @@ fn vertical_strip_switches_to_horizontal_unless_configured_otherwise() {
 }
 
 #[test]
-fn vertical_rows_scroll_by_schema_page_and_number_the_partial_tail() {
-    let site = site_with_layout("grid-aligned", VERTICAL, 10);
+fn aligned_groups_scroll_by_schema_page_and_number_the_partial_tail() {
+    for (name, layout) in [("upright", VERTICAL), ("rows", "horizontal: true"), ("columns", "horizontal: false")] {
+        let site = site_with_layout(&format!("grid-aligned-{name}"), layout, 10);
+        check_aligned_groups(&site);
+    }
+}
+
+fn check_aligned_groups(site: &Site) {
     let server = site.start();
     let mut t = server.program("inline.exe");
+    let key = |t: &mut Typist, code| key_with_mask(t, code, ALIGNED_CAPS);
     let strip = key(&mut t, 'z' as u32);
     let opened = key(&mut t, PAGE_DOWN);
     let grid = panel(&opened);
@@ -116,6 +124,90 @@ fn vertical_rows_scroll_by_schema_page_and_number_the_partial_tail() {
     assert_eq!(panel(&previous), panel(&last));
     assert_eq!(&labels(&previous)[10..20], labels(&strip));
     assert_eq!(commit(&key(&mut t, '0' as u32)).as_deref(), Some("字39"));
+}
+
+#[test]
+fn native_grids_keep_orientation_and_map_arrows_to_the_visible_axes() {
+    for horizontal in [false, true] {
+        let (layout, across, back, along, previous) = if horizontal {
+            (LayoutType::Horizontal, DOWN, XK_Up, XK_Right, XK_KP_Left)
+        } else {
+            (LayoutType::Vertical, XK_KP_Right, XK_Left, DOWN, XK_Up)
+        };
+        for convert in [false, true] {
+            let style = format!("horizontal: {horizontal}\n  expanded_horizontal: {convert}");
+            let site = site_with_layout(&format!("grid-native-{horizontal}-{convert}"), &style, 10);
+            let server = site.start();
+            let (mut t, welcome) = server.program_and_welcome("inline.exe");
+            let key = |t: &mut Typist, code| key_with_mask(t, code, ALIGNED_CAPS);
+            assert_eq!(welcome.style.unwrap().client_caps & ALIGNED_GRID, 0);
+            let first = key(&mut t, 'z' as u32);
+            let style = first.style.as_ref().unwrap();
+            assert_eq!(style.layout_type, layout);
+            assert_ne!(style.client_caps & ALIGNED_GRID, 0);
+            assert!(!panel(&first).expanded);
+            let opened = key(&mut t, ']' as u32);
+            assert!(opened.style.is_none(), "opening must keep the same layout");
+            assert!(panel(&opened).expanded);
+            for (code, index) in [(along, 1), (across, 11), (back, 1), (previous, 0), (across, 10)] {
+                let moved = key(&mut t, code);
+                assert_eq!(moved.cinfo.as_ref().unwrap().highlighted, index);
+                assert_eq!(panel(&moved), panel(&opened));
+            }
+            let prev = key(&mut t, '[' as u32);
+            assert_eq!(&labels(&prev)[..10], labels(&first));
+            assert!(!panel(&key(&mut t, ESCAPE)).expanded);
+            let click = |t: &mut Typist, r: &Response, action| t.send(Request::Grid { token: panel(r).token, action });
+            let open = key(&mut t, PAGE_DOWN);
+            let hover = click(&mut t, &open, GridAction::Highlight(22));
+            assert_eq!(&labels(&hover)[20..], labels(&first));
+            let chosen = click(&mut t, &hover, GridAction::Select(21));
+            assert_eq!(commit(&chosen).as_deref(), Some("字21"));
+            assert_eq!(chosen.style.unwrap().client_caps & ALIGNED_GRID, 0);
+            assert!(key(&mut t, 'n' as u32).cinfo.unwrap().grid.is_none());
+        }
+    }
+}
+
+#[test]
+fn native_grids_drop_stale_clicks_if_the_panel_loses_alignment_support() {
+    for horizontal in [false, true] {
+        let site = site_with_layout(&format!("grid-drop-{horizontal}"), &format!("horizontal: {horizontal}"), 10);
+        let server = site.start();
+        let mut t = server.program("inline.exe");
+        key_with_mask(&mut t, 'z' as u32, ALIGNED_CAPS);
+        let opened = key_with_mask(&mut t, PAGE_DOWN, ALIGNED_CAPS);
+        key_with_mask(&mut t, PAGE_DOWN, ALIGNED_CAPS);
+        let legacy = key(&mut t, 0);
+        assert_eq!(legacy.style.as_ref().unwrap().client_caps & ALIGNED_GRID, 0);
+        assert_eq!(candidates(&legacy)[0], "字0");
+        let stale = Request::Grid { token: panel(&opened).token, action: GridAction::Select(3) };
+        assert_eq!(t.send(stale).result, 0);
+        let next = key(&mut t, PAGE_DOWN);
+        if horizontal {
+            assert_eq!(panel(&next).columns, 6);
+            assert_eq!(candidates(&next).len(), 34);
+        } else {
+            assert!(next.cinfo.as_ref().unwrap().grid.is_none());
+            assert_eq!(candidates(&next)[0], "字10");
+        }
+    }
+}
+
+#[test]
+fn oversized_or_fullscreen_native_lists_still_page_normally() {
+    for horizontal in [false, true] {
+        for (fullscreen, size) in [(false, 34), (true, 10)] {
+            let layout = format!("horizontal: {horizontal}\n  fullscreen: {fullscreen}");
+            let site = site_with_layout(&format!("grid-fallback-{horizontal}-{size}"), &layout, size);
+            let server = site.start();
+            let mut t = server.program("inline.exe");
+            assert!(key_with_mask(&mut t, 'z' as u32, ALIGNED_CAPS).cinfo.unwrap().grid.is_none());
+            let next = key_with_mask(&mut t, PAGE_DOWN, ALIGNED_CAPS);
+            assert!(next.cinfo.as_ref().unwrap().grid.is_none());
+            assert_eq!(candidates(&next)[0], format!("字{size}"));
+        }
+    }
 }
 
 #[test]

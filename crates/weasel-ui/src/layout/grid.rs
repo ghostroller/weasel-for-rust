@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! A strip of variable-width words over a page of equal-width cells.
-//! Moving the numbered row must not move click targets or resize the panel.
-use super::{Candidate, Font, Job, Rect, Size, align, is_transparent, scale_px};
+//! Left-to-right text, with candidates arranged by row or by column.
+//! Moving the numbers must not move click targets or resize the panel.
+use super::{Candidate, Font, Job, LayoutType, Rect, Size, align, is_transparent, scale_px};
 use weasel_ipc::types::CandidateGrid;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GridLayout {
+    /// X coordinates for a vertical list growing sideways, Y otherwise.
     pub separators: Vec<i32>,
     /// Display only. The full words stay available to TSF and to the engine.
     pub shortened: Vec<Option<Vec<u16>>>,
@@ -35,20 +36,146 @@ impl Job<'_> {
             && self.ctx.cinfo.comments.get(i).is_some_and(|c| !c.is_empty())
     }
 
-    pub(super) fn grid(&mut self, grid: CandidateGrid) {
-        let first = (grid.first_row as usize).clamp(1, self.n);
-        let cols = (grid.columns as usize).clamp(1, super::MAX_CANDIDATES);
-        let (ox, oy) = (self.l.offset_x, self.l.offset_y);
-        let (mx, my) = (self.l.margin_x, self.l.margin_y);
-        let px = self.l.px;
-        let left = ox + mx;
-        let (mut width, mut top) = (px.min_width, oy + my);
+    fn grid_header(&mut self) -> (i32, i32) {
+        let left = self.l.offset_x + self.l.margin_x;
+        let (mut width, mut top) = (self.l.px.min_width, self.l.offset_y + self.l.margin_y);
         if self.has_preedit() {
             self.l.preedit = self.inline_rect(self.preedit_size, true, (0, 0), left, &mut width, &mut top);
         }
         if !self.ctx.aux.is_empty() {
             self.l.aux = self.inline_rect(self.aux_size, false, (0, 0), left, &mut width, &mut top);
         }
+        (width, top)
+    }
+
+    fn finish_grid(&mut self, details: GridLayout, mut width: i32, bottom: i32) {
+        let (ox, oy) = (self.l.offset_x, self.l.offset_y);
+        self.l.grid = Some(details);
+        let mut height = (bottom + self.l.margin_y - oy).max(self.l.px.min_height);
+        self.place_status_icon(&mut width, &mut height);
+        self.l.size = Size { cx: width + 2 * ox, cy: height + 2 * oy };
+        self.finish_background();
+        self.round_corners();
+        self.split_texts();
+    }
+
+    /// Each schema page is one strip. The engine and the numbered shortcuts
+    /// stay in page order even when the strips are columns instead of rows.
+    pub(super) fn aligned_grid(&mut self, grid: CandidateGrid) {
+        let vertical = self.style.layout_type == LayoutType::Vertical;
+        let page = (grid.columns as usize).clamp(1, self.n);
+        let pages = self.n.div_ceil(page);
+        let axes = |within, group| if vertical { (group, within) } else { (within, group) };
+        let (cols, rows) = axes(page, pages);
+        let cell = |i| axes(i % page, i / page);
+        let (ox, oy) = (self.l.offset_x, self.l.offset_y);
+        let (mx, my) = (self.l.margin_x, self.l.margin_y);
+        let px = self.l.px;
+        let (minimum, top) = self.grid_header();
+        let available = |extent: i32, limit: i32| if limit > 0 { extent.min(limit) } else { extent };
+        let room_x = (available(self.screen.work_area.width() - 2 * ox, px.max_width) - 2 * mx).max(0);
+        let limit_y = available(self.screen.work_area.height() - 2 * oy, px.max_height);
+        let room_y = (limit_y - (top - oy) - my).max(0);
+        self.l.px.min_height = px.min_height.min(limit_y);
+
+        // Make room for a whole ideograph and a shortcut before spending the
+        // remaining space on gaps. A bar straddles the padded edge.
+        let em = self.m.measure(&['字' as u16], Font::Text).cx;
+        let label = self.label_sizes.iter().map(|s| s.cx).max().unwrap_or(0);
+        let rule = scale_px(2, self.screen.scale).max(1);
+        let mut gap_x = if vertical {
+            px.spacing.max(2 * px.hilite_padding_x + rule)
+        } else {
+            px.candidate_spacing.max(2 * px.hilite_padding_x)
+        };
+        let mut gap_y = if vertical {
+            px.candidate_spacing.max(2 * px.hilite_padding_y)
+        } else {
+            px.spacing.max(2 * px.hilite_padding_y + rule)
+        };
+        if cols > 1 {
+            gap_x = gap_x.min((room_x / cols as i32 - em - label).max(0));
+            self.l.px.hilite_padding_x = px.hilite_padding_x.min(gap_x / 2);
+        }
+        let mut mark = self.mark_metrics();
+        if self.style.mark_text.is_empty() {
+            mark = (mark - self.l.px.hilite_padding_x).max(0);
+        }
+        let prefix = mark + label + px.hilite_spacing * self.label_on;
+        let mut widths = vec![0; cols];
+        let mut heights = vec![0; rows];
+        for i in 0..self.n {
+            let (col, row) = cell(i);
+            let mut w = prefix + self.text_sizes[i].cx;
+            let mut h = self.text_sizes[i].cy.max(self.label_sizes[i].cy);
+            if self.grid_comment(i) {
+                w += px.hilite_spacing + self.comment_sizes[i].cx;
+                h = h.max(self.comment_sizes[i].cy);
+            }
+            widths[col] = widths[col].max(w);
+            heights[row] = heights[row].max(h);
+        }
+        // In a vertical list a wide preedit sets the original column's width.
+        // After scrolling, the minimum refers to the entire previous panel.
+        if vertical && self.ctx.cinfo.current_page <= 1 {
+            widths[0] = widths[0].max(minimum - 2 * mx);
+        }
+        let gaps = gap_x * (cols as i32 - 1);
+        let span = (widths.iter().sum::<i32>() + gaps).max(minimum - 2 * mx).min(room_x);
+        fit_widths(&mut widths, span - gaps);
+        let total = heights.iter().sum::<i32>();
+        if rows > 1 {
+            gap_y = gap_y.min((room_y - total).max(0) / (rows as i32 - 1));
+            self.l.px.hilite_padding_y = px.hilite_padding_y.min(gap_y / 2);
+        }
+        if total > room_y {
+            fit_widths(&mut heights, room_y);
+        }
+
+        let positions = |sizes: &[i32], start: i32, gap: i32| {
+            let mut p = start;
+            sizes.iter().map(|&size| {
+                let at = p;
+                p += size + gap;
+                at
+            }).collect::<Vec<_>>()
+        };
+        let lefts = positions(&widths, ox + mx, gap_x);
+        let tops = positions(&heights, top, gap_y);
+        let mut details = GridLayout { shortened: vec![None; self.n], ..GridLayout::default() };
+        // The highlight band already separates the numbered strip from its neighbours.
+        let active = self.id / page;
+        for p in 1..pages {
+            if p != active && p - 1 != active {
+                details.separators.push(if vertical { lefts[p] - gap_x / 2 } else { tops[p] - gap_y / 2 });
+            }
+        }
+        for i in 0..self.n {
+            let (col, row) = cell(i);
+            let rect = Rect::at(lefts[col], tops[row], Size { cx: widths[col], cy: heights[row] });
+            self.grid_cell(i, rect, mark, label, &mut details);
+            // This setting reverses the parts within each list item, not the page order.
+            if vertical && self.style.vertical_right_to_left {
+                let c = &mut self.l.candidates[i];
+                for part in [&mut c.label, &mut c.text, &mut c.comment] {
+                    if !part.is_null() {
+                        part.offset(rect.left + mark + rect.right - part.left - part.right, 0);
+                    }
+                }
+            }
+        }
+        self.finish_grid(details, span + 2 * mx, top + total.min(room_y) + gap_y * (rows as i32 - 1));
+    }
+
+    /// The original strip above a grid with shorter rows and a paging button.
+    pub(super) fn grid(&mut self, grid: CandidateGrid) {
+        let first = (grid.first_row as usize).clamp(1, self.n);
+        let cols = (grid.columns as usize).clamp(1, super::MAX_CANDIDATES);
+        let ox = self.l.offset_x;
+        let mx = self.l.margin_x;
+        let px = self.l.px;
+        let left = ox + mx;
+        let (mut width, mut top) = self.grid_header();
 
         let em = self.m.measure(&['字' as u16], Font::Text).cx;
         let arrow = scale_px(24, self.screen.scale).max(em);
@@ -110,7 +237,7 @@ impl Job<'_> {
                     left + (span + gap) * (i + 1 - start) as i32 / cols as i32 - gap
                 };
                 let rect = Rect::new(x, top, edge, top + height);
-                self.grid_cell(i, rect, mark, &mut details);
+                self.grid_cell(i, rect, mark, self.label_sizes[i].cx, &mut details);
                 x = edge + gap;
             }
             let button = Rect::new(
@@ -127,27 +254,21 @@ impl Job<'_> {
             top += height;
             start = end;
         }
-        self.l.grid = Some(details);
-        let mut height = (top + my - oy).max(px.min_height);
-        self.place_status_icon(&mut width, &mut height);
-        self.l.size = Size { cx: width + 2 * ox, cy: height + 2 * oy };
-        self.finish_background();
-        self.round_corners();
-        self.split_texts();
+        self.finish_grid(details, width, top);
     }
 
-    fn grid_cell(&mut self, i: usize, rect: Rect, mark: i32, grid: &mut GridLayout) {
+    fn grid_cell(&mut self, i: usize, rect: Rect, mark: i32, slot: i32, grid: &mut GridLayout) {
         let align_type = self.style.align_type;
         let at = |x: i32, size: Size| Rect::at(x, rect.top + align(align_type, rect.height(), size.cy), size);
         let mut c = Candidate { rect, ..Candidate::default() };
         let mut x = rect.left + mark;
         let gap = self.l.px.hilite_spacing;
         let label = self.label_sizes[i];
-        if label.cx > 0 && label.cx < rect.right - x {
+        if slot > 0 && slot < rect.right - x {
             if self.ctx.cinfo.labels.get(i).is_some_and(|t| !t.is_empty()) {
                 c.label = at(x, label);
             }
-            x += label.cx;
+            x += slot;
             x += gap.min((rect.right - x - self.text_sizes[i].cx).max(0));
         }
         let text = self.fit_grid_text(i, rect.right - x, grid);

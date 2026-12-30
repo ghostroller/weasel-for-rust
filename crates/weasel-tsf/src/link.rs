@@ -6,7 +6,9 @@
 use crate::service::Service;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
-use weasel_ipc::{Client, Context, GRID_CAPABLE, KeyEvent, ROW_PAGING_CAPABLE, Request, Response, WString};
+use weasel_ipc::{
+    ALIGNED_GRID_CAPABLE, Client, Context, GRID_CAPABLE, KeyEvent, ROW_PAGING_CAPABLE, Request, Response, WString,
+};
 use windows::Win32::UI::TextServices::ITfContext;
 
 /// A server that needs this long to answer or to refuse is hung or overloaded. Leave the
@@ -143,7 +145,7 @@ impl Service {
             if cfg!(feature = "ui") && self.candidates.is_ours_to_show()
                 && (self.candidates.is_started() || !self.status.borrow().composing)
             {
-                key.mask |= GRID_CAPABLE | ROW_PAGING_CAPABLE;
+                key.mask |= GRID_CAPABLE | ROW_PAGING_CAPABLE | ALIGNED_GRID_CAPABLE;
             }
             let begin = Instant::now();
             let answer = self.link.client.borrow_mut().process_key_event_after(key, before);
