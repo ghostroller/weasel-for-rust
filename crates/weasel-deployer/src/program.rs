@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The command line. Whatever the window can do can be done here as well, through the same `control` and `work`, so that
 //! scripts and tests need no mouse.
+pub mod rules;
+
 use crate::app::Page;
 use crate::context::Context;
 use crate::control::{Control, SETTINGS, describe};
@@ -37,7 +39,7 @@ pub fn way(args: &[String]) -> Way {
     match first.to_ascii_lowercase().as_str() {
         "/deploy" | "/sync" | "/install" => Way::Work { console: false },
         "/dict" | "/learn" if more => Way::Work { console: true },
-        "/list" | "/get" | "/set" | "/?" | "/help" => Way::Work { console: true },
+        "/list" | "/get" | "/set" | "/rules" | "/?" | "/help" => Way::Work { console: true },
         "/dict" => Way::Window(Page::Backup),
         "/learn" => Way::Window(Page::Learn),
         "/show" => Way::Window(args.get(1).and_then(|p| Page::from_name(p)).unwrap_or(Page::Look)),
@@ -105,6 +107,9 @@ fn tell_server(pipe: &str, request: Request) {
 
 /// Does what the command line says and returns the exit code.
 pub fn run(ctx: &Context, levers: &mut dyn Levers, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if let Some(command) = rules::arguments(args) {
+        return rules::run(ctx, Some(levers), command, out);
+    }
     for file in ["default.custom.yaml", "weasel.custom.yaml"] {
         create_if_missing(&ctx.dirs.user.join(file));
     }
@@ -274,6 +279,7 @@ const USAGE: &str = "Usage: WeaselRsDeployer.exe [option]\n\
     /list                   shows all settings and what they may be\n\
     /get <name>             shows a setting\n\
     /set <name> <value>...  changes settings, at once and everywhere\n\
+    /rules help             manage AI Pinyin weights, pins and hidden words (JSON)\n\
     /learn <file>...        learns from documents or folders\n\
     /deploy                 builds everything again\n\
     /sync                   synchronizes user dictionaries\n\

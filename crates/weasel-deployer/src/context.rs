@@ -33,6 +33,19 @@ pub struct Context {
 }
 
 impl Context {
+    /// An agent may call a build-tree CLI without copying a second set of
+    /// dictionaries. Never substitute the installed data in a sandbox.
+    pub(crate) fn rule_context(&self) -> Self {
+        let mut ctx = self.clone();
+        if self.deployer_mutex == DEPLOYER_MUTEX && !self.dirs.shared.exists()
+            && let Some(dir) = installation_dir().filter(|dir| dir.is_absolute())
+        {
+            ctx.dirs.shared = dir.join("data");
+            ctx.dirs.prebuilt = ctx.dirs.shared.clone();
+        }
+        ctx
+    }
+
     pub fn installed() -> Context {
         let shared = exe_dir().join("data");
         let user = user_data_dir();

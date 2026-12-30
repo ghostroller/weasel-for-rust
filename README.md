@@ -89,6 +89,8 @@ patch:
 
 分数调整和预览需要启用 AI 拼音的 AI 选词。规则按完整的输入字母匹配，因此 `kkan` 和 `kankan` 不受这条规则影响。正数提高优先级，负数降低优先级，也可以用小数。实际输入时前文和纠错可能影响候选。[更多示例](schemas/smart_pinyin/README.md#候选词权重)
 
+脚本和 Agent 可以用 `WeaselRsDeployer.exe /rules get m` 读取已保存的规则。新增、修改和移除均可在命令末尾加 `--dry-run` 试算，每次返回一行 JSON。见[候选规则命令行](docs/rules-cli.md)。
+
 ## 翻页展开候选
 
 竖排、横排和直书都能原地展开。此功能默认关闭。可在“设置 → 外观”打开“翻页展开”，也可以在 Rust 小狼毫的 `%APPDATA%\RimeRS\weasel.custom.yaml` 的 `patch` 下加入以下设置，再重新部署。原有的布局设置可以保留。

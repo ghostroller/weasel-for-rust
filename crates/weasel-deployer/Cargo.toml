@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 rime-config = { path = "../rime-config" }
 rayon = "1.12"
+serde_json = { version = "1", default-features = false, features = ["std"] }
 doc-text = { path = "../doc-text" }
 rime-levers = { path = "../rime-levers" }
 weasel-ipc = { path = "../weasel-ipc" }

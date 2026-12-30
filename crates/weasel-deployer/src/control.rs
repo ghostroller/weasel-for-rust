@@ -376,6 +376,44 @@ impl Control {
         weights::read_placements(&patch.get(weights::PINS), &patch.get(weights::HIDDEN))
     }
 
+    /// Unlike the interactive editor's fallback on startup, a machine reader
+    /// must distinguish an empty profile from an unreadable settings file.
+    pub(crate) fn check_rule_source(&self) -> Result<(), WeightError> {
+        let custom = self.files[SMART_SCHEMA].custom_config();
+        let path = self.ctx.dirs.user.join("smart_pinyin.custom.yaml");
+        match Config::load(&path) {
+            Ok(file) if file.root() == custom.root() => {}
+            Err(ConfigError::NotFound(_)) if custom.root().is_null() => return Ok(()),
+            _ => return Err(WeightError::Save),
+        }
+        if !custom.is_map("") || !custom.is_map("patch") {
+            return Err(WeightError::Invalid);
+        }
+        let patch = custom.get_item("patch");
+        let mut placed = BTreeSet::new();
+        for key in [weights::PATH, weights::PINS, weights::HIDDEN] {
+            let Some(rules) = patch.as_map().and_then(|m| m.get(key)) else { continue };
+            if rules.is_null() {
+                continue;
+            }
+            for (code, item) in rules.as_map().ok_or(WeightError::Invalid)? {
+                let valid = if key == weights::PATH {
+                    item.as_map().is_some_and(|map| map.iter().all(|(word, s)| {
+                        weights::valid_text(word) && s.as_str().and_then(weights::parse_score).is_some()
+                    }))
+                } else {
+                    item.as_list().is_some_and(|list| list.iter().all(|i| {
+                        i.as_str().is_some_and(|word| weights::valid_text(word) && placed.insert((code, word)))
+                    }))
+                };
+                if !weights::valid_code(code) || !valid {
+                    return Err(WeightError::Invalid);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Keep the exact imported lists in the customization metadata, outside
     /// the schema. Never undo a code the user subsequently edited by hand.
     fn last_pin_import(&self) -> Map {

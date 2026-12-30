@@ -186,13 +186,18 @@ pub fn apply(ctx: &Context, levers: &mut dyn Levers, effect: Effect) -> bool {
         }
         Effect::Engine => {
             let Some(maintenance) = Maintenance::wait(ctx) else { return false };
-            outdated(ctx, effect);
-            let done = levers.deploy();
-            levers.deploy_config_file("weasel.yaml", "config_version");
-            drop(maintenance);
-            done
+            deploy_engine(ctx, levers, maintenance)
         }
     }
+}
+
+/// The rules CLI reserves maintenance before saving, so a busy service can
+/// reject the request without leaving an unapplied change on disk.
+pub(crate) fn deploy_engine(ctx: &Context, levers: &mut dyn Levers, _maintenance: Maintenance) -> bool {
+    outdated(ctx, Effect::Engine);
+    let done = levers.deploy();
+    levers.deploy_config_file("weasel.yaml", "config_version");
+    done
 }
 
 fn learn(ctx: &Context, levers: &mut dyn Levers) -> bool {

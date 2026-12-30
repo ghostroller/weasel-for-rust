@@ -18,6 +18,11 @@ fn main() -> ExitCode {
     }
     windows_setup::prepare_thread(ui_language());
     let ctx = sandbox.map_or_else(Context::installed, |root| Context::sandbox(root.as_ref()));
+    // Rule queries and dry runs need no workspace initialization, log, or
+    // message bringing an open settings window to the foreground.
+    if let Some(command) = program::rules::arguments(&args) {
+        return ExitCode::from(program::rules::run(&ctx, None, command, &mut std::io::stdout()) as u8);
+    }
     let _ = std::fs::create_dir_all(&ctx.dirs.user);
     match way {
         Way::Window(page) => {
