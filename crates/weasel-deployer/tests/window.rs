@@ -230,6 +230,94 @@ fn candidate_weights_add_edit_filter_and_undo() {
 }
 
 #[test]
+fn ice_import_previews_groups_preserves_local_edits_and_undo_survives_reopen() {
+    use rime_config::candidate_weights::Placement;
+    let root = our_context("ice_import_page");
+    let mut ctx = root.clone();
+    ctx.dirs.user = root.dirs.user.join("user");
+    ctx.dirs.staging = ctx.dirs.user.join("build");
+    let source = root.dirs.user.join("Rime/build/rime_ice.schema.yaml");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&ctx.dirs.user).unwrap();
+    let yaml = r#"pin_cand_filter:
+  - "m\t吗 嘛 呣 呒"
+  - "w\t我 万 往"
+  - "n\t你"
+  - "f\t发"
+  - "b\t不"
+  - "k\t看"
+  - "t\t他"
+  - "ma\t吗"
+  - "na ge\t那个 哪个"
+  - "kk\t看看"
+  - "ty\t同意"
+  - "bad"
+"#;
+    std::fs::write(&source, yaml).unwrap();
+    let mut c = Control::open(&ctx);
+    c.set_weights("m", &[("吗", 10.0)]).unwrap();
+    c.set_ranking("w", &[], &Placement { hidden: vec!["万".into()], ..Default::default() }).unwrap();
+    c.set_ranking("n", &[], &Placement { pinned: vec!["呢".into()], ..Default::default() }).unwrap();
+    let before = c.placements();
+    let read = || Control::open(&ctx);
+    let (mut app, mut still) = open(&ctx, UiLang::Hans, Page::Weights);
+    still.click(&mut app, 825.0, 136.0, 1.0);
+    still.click(&mut app, 681.0, 127.0, 1.0);
+    assert!(still.hint(&mut app, 155.0, 322.0, 1.0).unwrap().contains("待导入"));
+    assert!(still.hint(&mut app, 155.0, 368.0, 1.0).unwrap().contains("已有规则"));
+    still.click(&mut app, 373.0, 195.0, 1.0); // full spellings
+    still.click(&mut app, 841.0, 127.0, 1.0); // cancel
+    assert_eq!(read().placements(), before);
+    still.click(&mut app, 681.0, 127.0, 1.0);
+    still.click(&mut app, 155.0, 322.0, 1.0);
+    still.draw(&mut app, &Input { keys: vec![Key::Escape], ..Default::default() }, 1.0, 0.02);
+    assert_eq!(read().placements(), before);
+    assert!(still.commands.is_empty());
+
+    still.click(&mut app, 681.0, 127.0, 1.0);
+    still.click(&mut app, 819.0, 663.0, 1.0);
+    let imported = read().placements();
+    assert_eq!(imported.len(), 7, "only single letters by default");
+    assert_eq!(imported["m"].pinned, ["吗", "嘛", "呣", "呒"]);
+    assert_eq!(imported["w"], before["w"]);
+    assert_eq!(imported["n"], before["n"]);
+    assert_eq!(read().candidate_weights(), [("m".into(), "吗".into(), 10.0)]);
+    assert_eq!(read().pin_import_count(), 5);
+    drop(app);
+
+    let changed = Placement { pinned: vec!["别".into()], ..Default::default() };
+    read().set_ranking("b", &[], &changed).unwrap();
+    let (mut app, mut still) = open(&ctx, UiLang::Hans, Page::Weights);
+    still.click(&mut app, 825.0, 136.0, 1.0);
+    still.click(&mut app, 390.0, 127.0, 1.0);
+    assert_eq!(read().pin_import_count(), 0);
+    assert_eq!(read().placements().len(), 3);
+    assert_eq!(read().placements()["b"], changed);
+
+    still.click(&mut app, 681.0, 127.0, 1.0);
+    still.click(&mut app, 211.0, 195.0, 1.0); // clear single letters
+    still.click(&mut app, 819.0, 663.0, 1.0); // empty selection is a no-op
+    still.click(&mut app, 373.0, 195.0, 1.0);
+    still.click(&mut app, 535.0, 195.0, 1.0);
+    still.click(&mut app, 269.0, 663.0, 1.0);
+    still.click(&mut app, 155.0, 322.0, 1.0); // second page, skip ma
+    still.draw(&mut app, &Input { x: 155.0, y: 322.0, inside: true, wheel: -1.0, ..Default::default() }, 1.0, 0.02);
+    assert!(still.hint(&mut app, 155.0, 322.0, 1.0).unwrap().starts_with("m "));
+    still.click(&mut app, 760.0, 195.0, 1.0);
+    still.draw(&mut app, &Input { edit: Some("看看".into()), ..Default::default() }, 1.0, 0.02);
+    still.click(&mut app, 155.0, 322.0, 1.0); // skip kk
+    still.click(&mut app, 819.0, 663.0, 1.0);
+    let selected = read().placements();
+    assert_eq!(selected.len(), 6);
+    for code in ["nage", "nag", "ty"] {
+        assert!(selected.contains_key(code));
+    }
+    assert_eq!(std::fs::read_to_string(source).unwrap(), yaml);
+    drop(app);
+    clean_up(&root);
+}
+
+#[test]
 fn schemes_open_above_the_page_and_close_again() {
     let ctx = our_context("above");
     let (mut app, mut still) = open(&ctx, UiLang::Hans, Page::Look);

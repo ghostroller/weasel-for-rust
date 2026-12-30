@@ -10,15 +10,17 @@
 //! | `stats` | `keys`, `microseconds` (all keys together), `chosen`, `lifted` (see `Tally`), `network` (1 if there is one), `today` and `all` (characters typed), `week` (the last seven days, today last) |
 //! | `think` text letters | for each word that would come first with or without the network: text, score, score without it |
 //! | `weights` letters | `weights`, count, then rows of text and AI score before manual changes, or `disabled` |
+//! | `rank` letters + draft | `rank`, count, then text, optional AI base score and actual position (0 if absent) |
 //! | `menu` | shows the menu beside the mouse; with x and y, there |
 use crate::answer::utf16;
 use crate::server::{MenuState, Server};
-use rime_config::candidate_weights::{valid_code, valid_text};
+use rime_config::candidate_weights::{RANK_LIMIT, RankQuery, valid_code, valid_text};
 use rime_core::env::Env;
 use rime_core::gear::script::WeightPreview;
 use rime_core::key::KeyEvent;
 use rime_core::session::{MenuView, Session};
 use rime_core::sym;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 use std::time::Instant;
@@ -34,7 +36,7 @@ const LETTERS: usize = 40;
 /// Keep complete rows within the client's first 16 KiB response buffer.
 /// Call replies use 4 bytes each for the result and string length, plus flags.
 const WEIGHT_UNITS: usize = (16 * 1024 - 9) / 2;
-const WEIGHT_ROWS: usize = 200;
+const WEIGHT_ROWS: usize = RANK_LIMIT;
 const SCRIPTS: [&str; 4] = ["zh_hans", "zh_hant", "zh_hant_hk", "zh_hant_tw"];
 
 /// Marks the first word if the network has brought it there.
@@ -83,15 +85,15 @@ impl Server {
                 ))
             }
             ("think", Some(before), Some(letters)) => self.think(before, letters),
+            ("rank", ..) => {
+                let q = RankQuery::parse(text)?;
+                self.with_preview(|preview| {
+                    let words = preview.rank(&q.code, &q.scores, &q.placement, RANK_LIMIT);
+                    rank_rows(&q, words, preview.scores(&q.code))
+                })
+            }
             ("weights", Some(letters), None) if letters.len() <= LETTERS && valid_code(letters) => {
-                if self.weight_preview.is_none() {
-                    let Some(preview) = WeightPreview::new(self.env()?) else { return Some("disabled\n".into()) };
-                    self.weight_preview = Some((Instant::now(), preview));
-                }
-                let (last, preview) = self.weight_preview.as_mut()?;
-                let answer = weight_rows(preview.scores(letters));
-                *last = Instant::now();
-                Some(answer)
+                self.with_preview(|preview| weight_rows(preview.scores(letters)))
             }
             ("menu", None, None) => {
                 let mut p = Default::default();
@@ -105,6 +107,16 @@ impl Server {
             }
             _ => None,
         }
+    }
+    fn with_preview(&mut self, query: impl FnOnce(&mut WeightPreview) -> String) -> Option<String> {
+        if self.weight_preview.is_none() {
+            let Some(preview) = WeightPreview::new(self.env()?) else { return Some("disabled\n".into()) };
+            self.weight_preview = Some((Instant::now(), preview));
+        }
+        let (last, preview) = self.weight_preview.as_mut()?;
+        let answer = query(preview);
+        *last = Instant::now();
+        Some(answer)
     }
     pub(crate) fn ask_for_menu(&mut self, id: u32, at: (i32, i32)) {
         let mut state = MenuState { at, ..Default::default() };
@@ -154,6 +166,37 @@ impl Server {
     }
 }
 
+/// The engine decides the order, including unscored custom phrases. Keep hidden
+/// or missing rules editable without giving them a place in the candidate strip.
+fn rank_rows(q: &RankQuery, words: Vec<String>, scores: Vec<(String, f32)>) -> String {
+    let scores: HashMap<_, _> = scores.into_iter().collect();
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for (position, word) in words.iter().enumerate() {
+        if !valid_text(word) || !seen.insert(word) {
+            // A custom phrase can contain a control character or have the
+            // same text as a different candidate. Keep later ranks intact.
+            continue;
+        }
+        rows.push((word, position + 1));
+    }
+    for word in q.placement.pinned.iter().chain(&q.placement.hidden).chain(q.scores.iter().map(|r| &r.0)) {
+        if seen.insert(word) {
+            rows.push((word, 0));
+        }
+    }
+    let mut out = format!("rank\t{}\n", rows.len());
+    let mut left = WEIGHT_UNITS - out.len();
+    for (word, rank) in rows {
+        let raw = scores.get(word).filter(|s| s.is_finite()).map(f32::to_string).unwrap_or_default();
+        let row = format!("{word}\t{raw}\t{rank}\n");
+        let Some(rest) = left.checked_sub(row.encode_utf16().count()) else { break };
+        left = rest;
+        out.push_str(&row);
+    }
+    out
+}
+
 fn weight_rows(mut scores: Vec<(String, f32)>) -> String {
     scores.retain(|(text, score)| valid_text(text) && score.is_finite());
     let mut out = format!("weights\t{}\n", scores.len());
@@ -172,6 +215,21 @@ fn weight_rows(mut scores: Vec<(String, f32)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merged_order_includes_unscored_phrases_and_absent_rules() {
+        let q = RankQuery::parse("rank\tm\np\t吗\nh\t呣\ns\t吗\t10\ns\t呣\t-3\n").unwrap();
+        let words = vec!["吗".into(), "呒".into(), "没".into()];
+        let scores = vec![("没".into(), -1.0), ("吗".into(), -3.25)];
+        assert_eq!(rank_rows(&q, words, scores), "rank\t4\n吗\t-3.25\t1\n呒\t\t2\n没\t-1\t3\n呣\t\t0\n");
+    }
+
+    #[test]
+    fn one_uneditable_phrase_does_not_hide_the_rest_of_the_menu() {
+        let q = RankQuery::parse("rank\tm\n").unwrap();
+        let words = vec!["呒".into(), "a\tb".into(), "呒".into(), "吗".into()];
+        assert_eq!(rank_rows(&q, words, vec![]), "rank\t2\n呒\t\t1\n吗\t\t4\n");
+    }
 
     #[test]
     fn preview_preserves_scores_and_reports_the_untruncated_count() {

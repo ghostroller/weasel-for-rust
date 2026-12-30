@@ -12,6 +12,7 @@ pub mod context;
 pub mod control;
 pub mod dialog;
 pub mod engine;
+pub mod ice;
 pub mod levers;
 pub mod pictures;
 pub mod program;

@@ -7,10 +7,12 @@ use crate::engine::*;
 use std::rc::Rc;
 
 pub mod charset;
+mod placement;
 mod reverse_lookup;
 mod simplifier;
 mod single_char;
 mod uniquifier;
+pub(crate) use placement::Placements;
 pub use uniquifier::text_key;
 
 pub fn create(t: &Ticket) -> Option<Rc<dyn Filter>> {

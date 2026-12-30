@@ -71,7 +71,7 @@ pub fn exe_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Into::into)).unwrap_or_default()
 }
 
-fn read_string(root: HKEY, key: &str, name: &str) -> Option<String> {
+pub(crate) fn read_string(root: HKEY, key: &str, name: &str) -> Option<String> {
     let (key, name) = (HSTRING::from(key), HSTRING::from(name));
     let mut buf = vec![0u16; 1024];
     let mut bytes = (buf.len() * 2) as u32;

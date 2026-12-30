@@ -96,5 +96,9 @@ fn nonsense() {
     }
     assert_eq!(settings.call(&format!("weights\t{}", "a".repeat(41))), None);
     assert_eq!(settings.call("weights\tkk").as_deref(), Some("disabled\n"));
+    for text in ["rank", "rank\tM", "rank\tm\np\t词\nh\t词", "rank\tm\ns\t吗\tNaN"] {
+        assert_eq!(settings.call(text), None);
+    }
+    assert_eq!(settings.call("rank\tm\np\t吗\n").as_deref(), Some("disabled\n"));
     assert_eq!(candidates(&t.keys("n")), ["你", "你好", "拟好"]);
 }

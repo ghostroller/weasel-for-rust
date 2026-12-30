@@ -1,14 +1,37 @@
 // SPDX-FileCopyrightText: 2026 jonathannzhao
 // SPDX-License-Identifier: GPL-3.0-only
 //! Rules for the final ranking of candidates in AI Pinyin.
+mod ice_import;
 mod preview;
 
 use super::parts::card;
 use super::*;
 use crate::control::WeightError;
-use rime_config::candidate_weights::{parse_score, valid_code, valid_text};
+use rime_config::candidate_weights::{Placement, parse_score, valid_code, valid_text};
 
 type Rule = (String, String, f32);
+type Placements = HashMap<String, Placement>;
+
+#[derive(PartialEq)]
+struct Rules {
+    scores: Vec<Rule>,
+    placements: Placements,
+    undoable: usize,
+}
+
+impl Rules {
+    fn read(control: &Control) -> Self {
+        Self { scores: control.candidate_weights(), placements: control.placements(), undoable: control.pin_import_count() }
+    }
+}
+
+enum Removed {
+    Score(Rule),
+    Placement(String, Placement),
+}
+
+const UNPIN: Label = Label::new("取消置顶", "取消置頂", "Unpin");
+const RESTORE: Label = Label::new("恢复", "恢復", "Restore");
 const ROWS: usize = 5;
 const CODE: Label = Label::new("输入字母", "輸入字母", "Letters");
 const WORD: Label = Label::new("候选词", "候選詞", "Candidate");
@@ -34,9 +57,12 @@ pub(super) struct Weights {
     search: String,
     page: usize,
     error: Option<Label>,
-    removed: Option<Rule>,
+    removed: Option<Removed>,
+    show_placements: bool,
+    import: Option<ice_import::Import>,
+    notice: Option<ice_import::Notice>,
     // Rebuild the list only when the settings change.
-    rules: Option<Vec<Rule>>,
+    rules: Option<Rules>,
 }
 
 enum Action {
@@ -47,7 +73,12 @@ enum Action {
     Edit(Rule),
     Step(Rule, f32),
     Delete(Rule),
+    ClearPlacement(String, String),
     Undo,
+    ShowImport,
+    CancelImport,
+    ImportPins,
+    UndoPinImport,
 }
 
 fn failure(error: WeightError) -> Label {
@@ -63,9 +94,11 @@ impl App {
     pub(super) fn weights_page(&mut self, ui: &mut Ui) {
         let w = &mut self.weights;
         let lang = self.lang;
-        let rules = w.rules.get_or_insert_with(|| self.control.candidate_weights());
+        let rules = w.rules.get_or_insert_with(|| Rules::read(&self.control));
         let failed = self.work.status.lock().deploy_failed;
-        let action = if w.managing {
+        let action = if let Some(import) = &mut w.import {
+            import.draw(ui, lang, rules.undoable, w.error)
+        } else if w.managing {
             let enabled = self.control.is_on("mind.on") && self.control.list("type.schemas").iter().any(|s| s == "smart_pinyin");
             let form = w.form(ui, lang, enabled, failed);
             form.or(w.list(ui, lang))
@@ -73,7 +106,7 @@ impl App {
             w.preview.draw(ui, lang, &self.work, rules, w.error.or_else(|| failed.then_some(DEPLOY_FAILED)))
         };
         if let Some(action) = action {
-            w.error = w.handle(action, &mut self.control).err();
+            w.error = w.handle(action, &mut self.control, &self.ctx).err();
             if self.control.waiting.is_some() {
                 self.mind = Default::default();
             }
@@ -90,13 +123,15 @@ impl Weights {
 
     pub(super) fn reload(&mut self, control: &Control) {
         // Even an unrelated command-line /get sends a reload to the window.
-        if self.rules.as_ref().is_some_and(|rules| *rules != control.candidate_weights()) {
+        if self.rules.as_ref().is_some_and(|rules| *rules != Rules::read(control)) {
             *self = Self::default();
         }
     }
 
     pub(super) fn cancel(&mut self) -> bool {
-        if !self.managing {
+        if self.import.take().is_some() {
+            self.error = None;
+        } else if !self.managing {
             self.error = None;
             return self.preview.cancel();
         } else if self.draft.original.is_some() || !self.draft.code.is_empty() || !self.draft.text.is_empty() || !self.draft.score.is_empty() {
@@ -111,13 +146,42 @@ impl Weights {
         true
     }
 
-    fn handle(&mut self, action: Action, control: &mut Control) -> Result<(), Label> {
+    fn handle(&mut self, action: Action, control: &mut Control, ctx: &Context) -> Result<(), Label> {
         let d = &mut self.draft;
         let editing = d.original.as_ref().map(|(c, t)| (c.as_str(), t.as_str()));
         let mut removed = None;
+        self.notice = None;
         match action {
+            Action::ShowImport => {
+                let source = crate::ice::load(ctx).map_err(ice_import::read_error)?;
+                let rules = self.rules.as_ref().ok_or(failure(WeightError::Missing))?;
+                self.import = Some(ice_import::Import::new(source, &rules.placements, &self.preview));
+                return Ok(());
+            }
+            Action::CancelImport => {
+                self.import = None;
+                return Ok(());
+            }
+            Action::ImportPins => {
+                let import = self.import.as_ref().ok_or(failure(WeightError::Missing))?;
+                let selected = import.selected();
+                let count = control.import_pins(&selected).map_err(failure)?;
+                self.notice = Some(ice_import::Notice::Imported(count));
+                self.import = None;
+                self.show_placements = true;
+                self.search.clear();
+                self.page = 0;
+                self.rules = None;
+            }
+            Action::UndoPinImport => {
+                let count = control.undo_pin_import().map_err(failure)?;
+                self.notice = Some(ice_import::Notice::Undone(count));
+                self.rules = None;
+            }
             Action::Manage => {
                 self.preview.refresh();
+                self.show_placements = self.rules.as_ref().is_some_and(|r| r.scores.is_empty() && !r.placements.is_empty());
+                self.page = 0;
                 self.managing = true;
                 return Ok(());
             }
@@ -146,8 +210,9 @@ impl Weights {
                 let score = parse_score(&d.score).ok_or(Label::new("分数请填数字，例如 5 或 -1.5", "分數請填數字，例如 5 或 -1.5", "Enter a score such as 5 or -1.5."))?;
                 control.change_weight(editing, Some((code, text, score))).map_err(failure)?;
                 self.search.clear();
-                let rules = control.candidate_weights();
-                self.page = rules.iter().position(|r| r.0 == code && r.1 == text).unwrap_or(0) / ROWS;
+                self.show_placements = false;
+                let rules = Rules::read(control);
+                self.page = rules.scores.iter().position(|r| r.0 == code && r.1 == text).unwrap_or(0) / ROWS;
                 self.rules = Some(rules);
                 *d = Draft::default();
             }
@@ -157,7 +222,7 @@ impl Weights {
                 if editing == Some(key) {
                     *d = Draft::default();
                 }
-                removed = Some((code, text, score));
+                removed = Some(Removed::Score((code, text, score)));
                 self.rules = None;
             }
             Action::Step((code, text, score), step) => {
@@ -168,11 +233,26 @@ impl Weights {
                 }
                 self.rules = None;
             }
+            Action::ClearPlacement(code, word) => {
+                let prev = self.rules.as_ref().and_then(|r| r.placements.get(&code)).ok_or(failure(WeightError::Missing))?;
+                let mut next = prev.clone();
+                next.pinned.retain(|w| *w != word);
+                next.hidden.retain(|w| *w != word);
+                control.set_ranking(&code, &[], &next).map_err(failure)?;
+                removed = Some(Removed::Placement(code, prev.clone()));
+                self.rules = None;
+            }
             Action::Undo => {
-                if let Some((code, text, score)) = &self.removed {
-                    control.change_weight(None, Some((code, text, *score))).map_err(failure)?;
-                    self.rules = None;
+                match &self.removed {
+                    Some(Removed::Score((code, text, score))) => {
+                        control.change_weight(None, Some((code, text, *score))).map_err(failure)?;
+                    }
+                    Some(Removed::Placement(code, prev)) => {
+                        control.set_ranking(code, &[], prev).map_err(failure)?;
+                    }
+                    None => return Ok(()),
                 }
+                self.rules = None;
             }
         }
         self.removed = removed;
@@ -186,11 +266,12 @@ impl Weights {
         let d = &mut self.draft;
         let editing = d.original.is_some();
         let heading = if editing { EDIT } else { Label::new("新增规则", "新增規則", "New rule") };
-        ui.say(Area::new(a.x + 22.0, a.y + 14.0, 300.0, 24.0), heading.get(lang), Type::bold(16.0), Align::Left, t.text);
+        ui.say(Area::new(a.x + 22.0, a.y + 14.0, 160.0, 24.0), heading.get(lang), Type::bold(16.0), Align::Left, t.text);
+        let import = ice_import::buttons(ui, lang, self.rules.as_ref()?.undoable);
         let back = Area::new(a.x + a.w - 155.0, a.y + 12.0, 136.0, 28.0);
         let preview = link(ui, back, "show_preview", Label::new("返回候选预览", "返回候選預覽", "Back to preview").get(lang));
         if editing {
-            let cancel = Area::new(back.x - 112.0, back.y, 104.0, 28.0);
+            let cancel = Area::new(490.0, back.y, 104.0, 28.0);
             if link(ui, cancel, "cancel_weight", CANCEL.get(lang)) {
                 *d = Draft::default();
                 self.error = None;
@@ -225,30 +306,48 @@ impl Weights {
         ui.p.icon(icon, save.x + 30.0, save.y + 20.0, 18.0, t.on_accent);
         ui.say(Area { x: save.x + 23.0, w: save.w - 23.0, ..save }, label.get(lang), Type::bold(14.0), Align::Center, t.on_accent);
         ui.hint(save, Label::new("保存到 smart_pinyin.custom.yaml 并自动部署", "儲存到 smart_pinyin.custom.yaml 並自動部署", "Save to smart_pinyin.custom.yaml and redeploy.").get(lang));
+        let note;
         let (message, color) = if let Some(error) = self.error {
-            (error, t.bad)
+            (error.get(lang), t.bad)
         } else if deploy_failed {
-            (DEPLOY_FAILED, t.bad)
+            (DEPLOY_FAILED.get(lang), t.bad)
+        } else if let Some(notice) = self.notice {
+            note = notice.text(lang);
+            (note.as_str(), t.good)
         } else if !enabled {
-            (Label::new("可先保存规则，启用 AI 拼音和 AI 选词后生效", "可先儲存規則，啟用 AI 拼音和 AI 選詞後生效", "Enable AI Pinyin and AI ranking to apply saved rules."), t.dim)
+            (Label::new("可先保存规则，启用 AI 拼音和 AI 选词后生效", "可先儲存規則，啟用 AI 拼音和 AI 選詞後生效", "Enable AI Pinyin and AI ranking to apply saved rules.").get(lang), t.dim)
         } else {
-            (Label::new("只调整已有候选词，最终顺序仍会随上下文变化", "只調整已有候選詞，最終順序仍會隨上下文變化", "Applies to existing candidates only. Their order still depends on context."), t.dim)
+            (Label::new("只调整已有候选词，最终顺序仍会随上下文变化", "只調整已有候選詞，最終順序仍會隨上下文變化", "Applies to existing candidates only. Their order still depends on context.").get(lang), t.dim)
         };
         ui.p.icon(Icon::Info, a.x + 30.0, a.y + 146.0, 16.0, color);
-        ui.say(Area::new(a.x + 46.0, a.y + 135.0, 730.0, 22.0), message.get(lang), Type::new(12.5), Align::Left, color);
-        if preview { Some(Action::Preview) } else { (touch.clicked || enter).then_some(Action::Save) }
+        ui.say(Area::new(a.x + 46.0, a.y + 135.0, 730.0, 22.0), message, Type::new(12.5), Align::Left, color);
+        if import.is_some() { import } else if preview { Some(Action::Preview) } else { (touch.clicked || enter).then_some(Action::Save) }
     }
 
     fn list(&mut self, ui: &mut Ui, lang: UiLang) -> Option<Action> {
         let t = ui.theme;
         let a = Area::new(PAGE.x, PAGE.y + 192.0, PAGE.w, PAGE.h - 192.0);
         card(ui, a);
-        let rules = self.rules.as_ref()?;
-        let saved = Label::new("已保存的规则", "已儲存的規則", "Saved rules");
-        let width = ui.say(Area::new(a.x + 22.0, a.y + 20.0, 180.0, 26.0), saved.get(lang), Type::bold(16.0), Align::Left, t.text);
-        let count = Area::new(a.x + width + 34.0, a.y + 22.0, 48.0, 22.0);
-        ui.p.fill(count, 11.0, t.soft);
-        ui.p.text(count, &rules.len().to_string(), Type::bold(12.5), Align::Center, t.accent);
+        let saved = self.rules.as_ref()?;
+        let rules = &saved.scores;
+        let n = saved.placements.values().map(|p| p.pinned.len() + p.hidden.len()).sum::<usize>();
+        for (i, (label, count)) in [
+            (Label::new("分数调整", "分數調整", "Scores"), rules.len()),
+            (Label::new("置顶与隐藏", "置頂與隱藏", "Pinned & hidden"), n),
+        ].into_iter().enumerate() {
+            let tab = Area::new(a.x + 18.0 + i as f32 * 156.0, a.y + 15.0, 151.0, 36.0);
+            let touch = ui.touch(id("weight_tab", i), tab);
+            let on = self.show_placements == (i == 1);
+            ui.p.fill(tab, 8.0, t.soft.fade(if on { 1.0 } else { touch.warm * 0.55 }));
+            let title = format!("{}  {count}", label.get(lang));
+            ui.say(tab, &title, Type::bold(13.5), Align::Center, if on { t.accent } else { t.dim });
+            ui.hint(tab, &title);
+            if touch.clicked && !on {
+                self.show_placements = i == 1;
+                self.page = 0;
+                ui.more();
+            }
+        }
 
         let search = Area::new(a.x + a.w - 282.0, a.y + 14.0, 260.0, 38.0);
         let hint = Label::new("搜索字母或候选词", "搜尋字母或候選詞", "Search letters or candidates");
@@ -259,8 +358,19 @@ impl Weights {
             self.page = 0;
         }
         let query = self.search.trim();
+        let mut entries = Vec::new();
+        if self.show_placements {
+            for (code, p) in &saved.placements {
+                for (i, word) in p.pinned.iter().chain(&p.hidden).enumerate() {
+                    if query.is_empty() || code.contains(query) || word.contains(query) {
+                        entries.push((code, word, (i < p.pinned.len()).then_some(i + 1)));
+                    }
+                }
+            }
+            entries.sort_by_key(|e| e.0);
+        }
         let filtered = || rules.iter().filter(|(c, w, _)| query.is_empty() || c.contains(query) || w.contains(query));
-        let total = if query.is_empty() { rules.len() } else { filtered().count() };
+        let total = if self.show_placements { entries.len() } else { filtered().count() };
         let pages = total.div_ceil(ROWS).max(1);
         if ui.input.inside && a.has(ui.input.x, ui.input.y) && ui.input.wheel != 0.0 {
             self.page = self.page.saturating_add_signed(ui.input.wheel.signum() as isize);
@@ -270,14 +380,40 @@ impl Weights {
         let head = Area::new(a.x + 14.0, a.y + 66.0, a.w - 28.0, 36.0);
         ui.p.fill(head, 8.0, t.back);
         let actions = Label::new("操作", "操作", "Actions");
+        let kind = if self.show_placements { Label::new("状态", "狀態", "Status") } else { SCORE };
         for (x, w, label, align) in [
             (32.0, 180.0, CODE, Align::Left), (224.0, 236.0, WORD, Align::Left),
-            (474.0, 178.0, SCORE, Align::Center), (686.0, 88.0, actions, Align::Center),
+            (474.0, 178.0, kind, Align::Center), (686.0, 88.0, actions, Align::Center),
         ] {
             ui.say(Area::new(a.x + x, head.y, w, head.h), label.get(lang), Type::new(12.5), align, t.dim);
         }
         let mut action = None;
-        for (i, rule) in filtered().skip(self.page * ROWS).take(ROWS).enumerate() {
+        for (i, (code, word, rank)) in entries.into_iter().skip(self.page * ROWS).take(ROWS).enumerate() {
+            let y = a.y + 106.0 + 51.0 * i as f32;
+            if i > 0 {
+                ui.p.fill(Area::new(a.x + 24.0, y - 1.0, a.w - 48.0, 1.0), 0.0, t.line.fade(0.7));
+            }
+            for (x, w, label, font) in [
+                (32.0, 172.0, code, Type::new(15.0)), (224.0, 232.0, word, Type::bold(15.0)),
+            ] {
+                let field = Area::new(a.x + x, y, w, 50.0);
+                ui.p.text(field, label, font, Align::Left, t.text);
+                ui.hint(field, label);
+            }
+            let (status, remove, color) = if let Some(rank) = rank {
+                (format!("{} {rank}", Label::new("置顶", "置頂", "Pinned").get(lang)), UNPIN, t.accent)
+            } else {
+                (Label::new("已隐藏", "已隱藏", "Hidden").get(lang).into(), RESTORE, t.dim)
+            };
+            let badge = Area::new(a.x + 512.0, y + 10.0, 102.0, 30.0);
+            ui.p.fill(badge, 8.0, t.card.mix(color, if t.dark { 0.22 } else { 0.09 }));
+            ui.p.text(badge, &status, Type::bold(13.0), Align::Center, color);
+            let name = format!("clear_placement:{code}:{word}");
+            if link(ui, Area::new(a.x + 686.0, y + 7.0, 88.0, 36.0), &name, remove.get(lang)) {
+                action = Some(Action::ClearPlacement(code.clone(), word.clone()));
+            }
+        }
+        for (i, rule) in filtered().skip(self.page * ROWS).take(if self.show_placements { 0 } else { ROWS }).enumerate() {
             let y = a.y + 106.0 + 51.0 * i as f32;
             let row = Area::new(head.x, y, head.w, 50.0);
             let selected = self.draft.original.as_ref().is_some_and(|(k, w)| k == &rule.0 && w == &rule.1);
@@ -318,7 +454,8 @@ impl Weights {
             }
         }
         if total == 0 {
-            let empty = if rules.is_empty() {
+            let no_rules = if self.show_placements { n == 0 } else { rules.is_empty() };
+            let empty = if no_rules {
                 Label::new("还没有规则", "還沒有規則", "No saved rules")
             } else {
                 Label::new("没有匹配的规则", "沒有符合的規則", "No matching rules")
@@ -326,7 +463,11 @@ impl Weights {
             ui.p.icon(Icon::Layers, a.center().0, a.y + 180.0, 36.0, t.faint);
             ui.say(Area { y: a.y + 210.0, h: 24.0, ..a }, empty.get(lang), Type::bold(15.0), Align::Center, t.dim);
             let b = Area::new(a.center().0 - 130.0, a.y + 242.0, 260.0, 34.0);
-            if rules.is_empty() {
+            if no_rules && self.show_placements {
+                if link(ui, b, "placement_example", Label::new("去预览页置顶或隐藏候选", "去預覽頁置頂或隱藏候選", "Pin or hide in preview").get(lang)) {
+                    action = Some(Action::Preview);
+                }
+            } else if no_rules {
                 if link(ui, b, "weight_example", EXAMPLE.get(lang)) {
                     self.draft = Draft { code: "kk".into(), text: "看看".into(), score: "+5".into(), ..Default::default() };
                     self.error = None;

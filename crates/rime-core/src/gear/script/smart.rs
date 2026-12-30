@@ -57,6 +57,13 @@ const STEP: Duration = Duration::from_micros(2500);
 const AT_ONCE: Duration = Duration::from_micros(500);
 /// After such a pause the system may have put aside what the model needs.
 const REST: Duration = Duration::from_secs(20);
+const KEY_BUDGET: Duration = Duration::from_millis(5);
+/// A cold model can run out of time before scoring the second token of
+/// a manually ranked word. Only exact codes with rules get this extra room.
+const RULE_BUDGET: Duration = Duration::from_millis(12);
+/// A cold preview must finish the same correction and mixed-input searches
+/// normally spread across the user's keystrokes.
+const PREVIEW_BUDGET: Duration = Duration::from_millis(50);
 /// Tokens that the model reads at a time to rate words.
 const BATCH: usize = 16;
 /// Words that cannot be among the first ones, even if the rest of them were certain, are not read.
@@ -262,6 +269,7 @@ pub struct Chooser {
     pub ahead_least: f32,
     /// Time for one key.
     pub budget: Duration,
+    explicit_budget: bool,
     /// When the last step between two keys was done, and how long it took, if there was more to do; and how long the key that
     /// is being answered may have waited for that.
     step: Option<(Instant, Duration)>,
@@ -389,7 +397,8 @@ impl Chooser {
             texts: None,
             ahead: 2,
             ahead_least: 0.1,
-            budget: Duration::from_millis(5),
+            budget: KEY_BUDGET,
+            explicit_budget: false,
             step: None,
             late: Duration::ZERO,
             rounds: 2,
@@ -499,6 +508,7 @@ impl Chooser {
             self.rounds = n.clamp(0, 8) as usize;
         }
         if let Some(ms) = c.get_double(&format!("{path}/budget")) {
+            self.explicit_budget = true;
             self.budget = Duration::from_secs_f64(ms.clamp(0.0, 1000.0) / 1e3);
         }
     }
@@ -551,6 +561,14 @@ impl Chooser {
         self.guesser.clear();
         self.foreseen.clear();
         self.context = Some(text);
+    }
+    /// Only called on the settings page's private scorer. A different draft
+    /// can have different habits even when the preceding text is unchanged.
+    pub(super) fn begin_preview(&mut self, context: String) {
+        self.news = ENOUGH_NEWS;
+        self.guesser.clear();
+        self.set_context(context, false);
+        self.budget = self.budget.max(PREVIEW_BUDGET);
     }
     /// Words of other languages that may stand among the Chinese ones, and the file with those of the user: see `Foreign::new`.
     pub fn know(&mut self, lines: &str, own: &Path) {
@@ -1004,9 +1022,11 @@ impl Chooser {
         others.append(&mut rest);
         others
     }
-    /// The model has to be ready at this moment if a key is to be answered now.
-    fn deadline(&self) -> Instant {
-        Instant::now() + self.budget.saturating_sub(self.late).max(self.budget / 3)
+    /// An upper bound, with no wait if the model finishes early. Respect an
+    /// explicit budget even when it equals the default.
+    fn key_budget(&self, adjusted: bool) -> Duration {
+        let budget = if adjusted && !self.explicit_budget && self.budget == KEY_BUDGET { RULE_BUDGET } else { self.budget };
+        budget.saturating_sub(self.late).max(budget / 3)
     }
     /// Gets ready for the next key, in steps. True if there is more to do.
     pub(super) fn prepare(&mut self, engine: &Engine) -> bool {
@@ -1248,6 +1268,7 @@ pub(super) struct Smart {
     rest: Option<Tail>,
     given: FxHashSet<u64>,
     count: usize,
+    adjusted: bool,
     deadline: Option<Instant>,
     context: String,
 }
@@ -1277,6 +1298,7 @@ impl Smart {
             return None;
         }
         let context = engine.text_before(start, CONTEXT);
+        let adjusted = typed.weights(len).is_some() || engine.has_placement(typed.lookup.borrow().input());
         Some(Smart {
             shared: shared.clone(),
             chooser: chooser.clone(),
@@ -1289,6 +1311,7 @@ impl Smart {
             rest: None,
             given: FxHashSet::default(),
             count: 0,
+            adjusted,
             deadline: None,
             context,
         })
@@ -1297,19 +1320,8 @@ impl Smart {
     /// saved its newest choices, borrow them for this single synchronous query.
     pub(super) fn raw_scores(mut self, live: Option<&RefCell<Chooser>>) -> Vec<(String, f32)> {
         let chooser = self.chooser.clone();
-        let _learning = live.map(|source| {
-            let mut guard = PreviewLearning { source: source.borrow_mut(), preview: &chooser };
-            guard.exchange();
-            guard
-        });
-        // Unlike a key event, a preview may have no prior letters warmed up.
-        // Allow time to score mixed input on the very first query, too.
-        let mut c = chooser.borrow_mut();
-        c.news = ENOUGH_NEWS;
-        c.guesser.clear();
-        c.set_context(self.context.clone(), false);
-        self.deadline = Some(Instant::now() + Duration::from_millis(50));
-        drop(c);
+        let _learning = PreviewLearning::borrow(live, &chooser);
+        chooser.borrow_mut().begin_preview(self.context.clone());
         let mut out = Vec::new();
         self.fill(Some(&mut out));
         out
@@ -1318,7 +1330,7 @@ impl Smart {
     fn fill(&mut self, preview: Option<&mut Vec<(String, f32)>>) -> bool {
         let chooser = self.chooser.clone();
         let c = &mut *chooser.borrow_mut();
-        let deadline = *self.deadline.get_or_insert_with(|| c.deadline());
+        let deadline = *self.deadline.get_or_insert_with(|| Instant::now() + c.key_budget(self.adjusted));
         let clock = Instant::now();
         c.set_context(std::mem::take(&mut self.context), true);
         self.context = c.context.clone().unwrap_or_default();
@@ -1690,15 +1702,63 @@ impl Smart {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn only_exact_rules_get_more_time_with_the_default_budget() {
+    use crate::gear::table::fixture::Fixture;
+    let f = Fixture::empty();
+    f.dict("words", "看 kan 100\n开 kai 50", "", &[], &[]);
+    f.file("test.model", "");
+    f.env.set_model_loader(Box::new(|_| Ok(Box::new(super::preview::model::Pairs::new(&["看", "开", "\n"], 1)))));
+    f.schema("smart_pinyin", r#"
+engine:
+  segmentors: [abc_segmentor]
+  translators: [script_translator]
+translator:
+  dictionary: words
+  enable_user_dict: false
+  choice:
+    model: test.model
+    candidate_weights: {kan: {看: 3}}
+    candidate_pins: {kai: [开]}
+    candidate_hidden: {k: [看]}
+"#);
+    let session = f.session("smart_pinyin");
+    let engine = &session.engine;
+    let t = make(&Ticket::new(engine, "translator", "script_translator"), Purpose::Typing);
+    let chooser = t.chooser.as_ref().unwrap();
+    let budget = |letters: &str| {
+        engine.set_input(letters);
+        let (lookup, use_user) = t.lookup(letters).unwrap();
+        let typed = Smart::new(&t.shared, chooser, lookup, 0, use_user, engine).unwrap();
+        chooser.borrow().key_budget(typed.adjusted)
+    };
+    assert_eq!(budget("kan"), RULE_BUDGET);
+    assert_eq!(budget("kai"), RULE_BUDGET);
+    assert_eq!(budget("k"), RULE_BUDGET);
+    assert_eq!(budget("ka"), KEY_BUDGET);
+    for ms in [2, 5, 20] {
+        chooser.borrow_mut().configure(&Config::from_yaml(&format!("choice: {{budget: {ms}}}")).unwrap(), "choice");
+        assert_eq!(budget("kan"), Duration::from_millis(ms));
+        assert_eq!(budget("ka"), Duration::from_millis(ms));
+    }
+}
+
 /// The preview and the typing engine each own a model with its own context,
 /// but the latest habits and English counts belong to the typing engine.
 /// Return them on unwind as well. No commits, keystrokes or file writes are
 /// made while they are on loan.
-struct PreviewLearning<'a> {
+pub(super) struct PreviewLearning<'a> {
     source: std::cell::RefMut<'a, Chooser>,
     preview: &'a RefCell<Chooser>,
 }
-impl PreviewLearning<'_> {
+impl<'a> PreviewLearning<'a> {
+    pub(super) fn borrow(live: Option<&'a RefCell<Chooser>>, preview: &'a RefCell<Chooser>) -> Option<Self> {
+        let mut guard = Self { source: live?.borrow_mut(), preview };
+        guard.exchange();
+        Some(guard)
+    }
+
     fn exchange(&mut self) {
         let (a, b) = (&mut *self.source, &mut *self.preview.borrow_mut());
         std::mem::swap(&mut a.habits, &mut b.habits);

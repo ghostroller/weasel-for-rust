@@ -96,10 +96,17 @@ pub struct ScriptTranslator {
 }
 
 pub fn create(t: &Ticket) -> Option<Rc<dyn Translator>> {
-    Some(make(t, None))
+    Some(make(t, Purpose::Typing))
 }
 
-fn make(t: &Ticket, preview_model: Option<&str>) -> Rc<ScriptTranslator> {
+enum Purpose<'a> {
+    Typing,
+    Preview(&'a str),
+    // A draft changes the weights, not the dictionary, model or its context.
+    Draft(&'a ScriptTranslator),
+}
+
+fn make(t: &Ticket, purpose: Purpose<'_>) -> Rc<ScriptTranslator> {
     let c = &t.schema.config;
     let options = TranslatorOptions::new(t);
     let int = |key: &str, default: i32| c.get_int(&t.path(key)).unwrap_or(default);
@@ -110,11 +117,15 @@ fn make(t: &Ticket, preview_model: Option<&str>) -> Rc<ScriptTranslator> {
     let max_homophones = usize::try_from(int("max_homophones", 1)).unwrap_or(usize::MAX);
     let max_sentences = options.max_sentences as usize;
     let s = Rc::new(ScriptTranslator {
-        chooser: memory.dict.as_ref().and_then(|d| match preview_model {
-            Some(file) => t.engine.env.load_chooser(t, d, file),
-            None => t.engine.env.chooser(t, d),
+        chooser: memory.dict.as_ref().and_then(|d| match purpose {
+            Purpose::Typing => t.engine.env.chooser(t, d),
+            Purpose::Preview(file) => t.engine.env.load_chooser(t, d, file),
+            Purpose::Draft(base) => base.chooser.clone(),
         }),
-        first: OnceCell::new(),
+        first: match purpose {
+            Purpose::Draft(base) => base.first.clone(),
+            _ => OnceCell::new(),
+        },
         max_word_length,
         core_word_length: if max_word_length <= 0 { core } else { core.min(max_word_length) },
         lookups: Default::default(),
@@ -136,7 +147,7 @@ fn make(t: &Ticket, preview_model: Option<&str>) -> Rc<ScriptTranslator> {
             options,
         }),
     });
-    if preview_model.is_none() {
+    if matches!(purpose, Purpose::Typing) {
         let _ = s.learner.set(connect(t.engine, &s));
     }
     if let Some(d) = &s.shared.memory.dict {
@@ -202,7 +213,11 @@ impl Translator for ScriptTranslator {
         if !segment.has_any_tag_in(&self.shared.options.tags) {
             return None;
         }
-        memory.finish_session();
+        // A settings preview must not commit pending changes to a typing
+        // session's user dictionary (e.g. before an undo).
+        if self.learner.get().is_some() {
+            memory.finish_session();
+        }
         let (lookup, use_user) = self.lookup(input)?;
         if let Some(c) = &self.chooser {
             c.borrow_mut().follow(engine);

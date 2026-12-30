@@ -72,7 +72,7 @@ impl Page {
             Page::Type => Label::new("用哪种方案打字，按哪个键切换中英文", "用哪種方案打字，按哪個鍵切換中英文", "The way to type, and the keys that switch between Chinese and English"),
             Page::Learn => Label::new("学你写过的文章，里面的词和术语以后更好打。文章只留在这台电脑上", "學你寫過的文章，裏面的詞和術語以後更好打。文章只留在這台電腦上", "Words of your own documents become easier to type. The documents stay on this computer"),
             Page::Mind => Label::new("AI 先看光标前面的字，再决定哪个词排第一。全在这台电脑上算，不上网", "AI 先看游標前面的字，再決定哪個詞排第一。全在這台電腦上算，不上網", "AI reads what is before the caret and decides which word comes first. All on this computer"),
-            Page::Weights => Label::new("调整 AI 拼音的候选顺序。输入的字母完全匹配时，正分让词靠前，负分让词靠后", "調整 AI 拼音的候選順序。輸入的字母完全匹配時，正分讓詞靠前，負分讓詞靠後", "Adjust AI Pinyin for an exact input. Positive scores raise a candidate, negative scores lower it."),
+            Page::Weights => Label::new("调整 AI 拼音的候选顺序。置顶、隐藏和加减分只对完全匹配的输入字母生效", "調整 AI 拼音的候選順序。置頂、隱藏和加減分只對完全符合的輸入字母生效", "Pin, hide or adjust scores in AI Pinyin. Rules apply only to the exact letters you type."),
             Page::Backup => Label::new("词库、习惯和设置存成一个文件夹，换电脑时带走", "詞庫、習慣和設置存成一個資料夾，換電腦時帶走", "Your words, habits and settings as one folder, for the next computer"),
         }
     }

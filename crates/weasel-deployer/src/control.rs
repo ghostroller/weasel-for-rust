@@ -8,7 +8,7 @@
 //! official Weasel, in its own format, so whoever edits them by hand can go on doing that.
 use crate::context::Context;
 use rime_config::{Config, ConfigError, CustomSettings, Item, Map, candidate_weights as weights};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use weasel_ipc::{LayoutType, UIStyle};
 use weasel_style::load_ui_style;
 
@@ -78,6 +78,7 @@ pub static SETTINGS: &[Setting] = &[
 
 const SMART: &str = "smart_pinyin";
 const SMART_SCHEMA: &str = "smart_pinyin.schema";
+const LAST_PIN_IMPORT: &str = "weasel_rs_ice_pins";
 const FONT: &str = "Microsoft YaHei UI";
 /// Fonts that only fill in what the chosen one does not have.
 const FALLBACK: &str = ", Segoe UI Emoji";
@@ -370,6 +371,80 @@ impl Control {
         weights::entries(map).map(|(code, text, score)| (code.into(), text.into(), score)).collect()
     }
 
+    pub fn placements(&self) -> HashMap<String, weights::Placement> {
+        let patch = self.files[SMART_SCHEMA].custom_config().get_item("patch");
+        weights::read_placements(&patch.get(weights::PINS), &patch.get(weights::HIDDEN))
+    }
+
+    /// Keep the exact imported lists in the customization metadata, outside
+    /// the schema. Never undo a code the user subsequently edited by hand.
+    fn last_pin_import(&self) -> Map {
+        let custom = self.files[SMART_SCHEMA].custom_config();
+        let last = custom.get_item("customization").get(LAST_PIN_IMPORT);
+        let patch = custom.get_item("patch");
+        let pins = patch.get(weights::PINS);
+        let hidden = patch.get(weights::HIDDEN);
+        let mut unchanged = Map::new();
+        for (code, list) in last.as_map().into_iter().flatten() {
+            if weights::valid_code(code) && list.as_list().is_some_and(|l| !l.is_empty())
+                && pins.get(code) == *list && hidden.get(code).is_null()
+            {
+                unchanged.set(code, list.clone());
+            }
+        }
+        unchanged
+    }
+
+    pub fn pin_import_count(&self) -> usize {
+        self.last_pin_import().len()
+    }
+
+    /// Import only unclaimed codes. One file replacement and one deployment
+    /// for the whole selection, including its undo information.
+    pub fn import_pins(&mut self, selected: &[crate::ice::Rule]) -> Result<usize, WeightError> {
+        use WeightError::Invalid;
+        let patch = self.files[SMART_SCHEMA].custom_config().get_item("patch");
+        let pins = patch.get(weights::PINS);
+        let hidden = patch.get(weights::HIDDEN);
+        if !hidden.is_null() && !hidden.is_map() {
+            return Err(Invalid);
+        }
+        let mut pins = if pins.is_null() { Map::new() } else { pins.as_map().ok_or(Invalid)?.clone() };
+        let mut imported = Map::new();
+        for rule in selected {
+            let code = &rule.code;
+            if pins.get(code).is_some() || hidden.as_map().is_some_and(|m| m.get(code).is_some()) {
+                continue;
+            }
+            let placement = weights::Placement { pinned: rule.words.clone(), hidden: Vec::new() };
+            if rule.words.is_empty() || weights::rank_query(code, &[], &placement).is_none() {
+                return Err(Invalid);
+            }
+            let words = Item::from(rule.words.iter().map(Item::from).collect::<Vec<_>>());
+            pins.set(code, words.clone());
+            imported.set(code, words);
+        }
+        let count = imported.len();
+        if count != 0 {
+            self.save_ranking(&[(weights::PINS, pins.into())], Some(imported))?;
+        }
+        Ok(count)
+    }
+
+    pub fn undo_pin_import(&mut self) -> Result<usize, WeightError> {
+        let last = self.last_pin_import();
+        if last.is_empty() {
+            return Ok(0);
+        }
+        let patch = self.files[SMART_SCHEMA].custom_config().get_item("patch");
+        let mut pins = patch.get(weights::PINS).as_map().ok_or(WeightError::Invalid)?.clone();
+        for code in last.keys() {
+            pins.remove(code);
+        }
+        self.save_ranking(&[(weights::PINS, pins.into())], Some(Map::new()))?;
+        Ok(last.len())
+    }
+
     fn editable_weights(&self) -> Result<Map, WeightError> {
         let rules = self.weight_rules();
         if rules.is_null() { Ok(Map::new()) } else { rules.as_map().cloned().ok_or(WeightError::Invalid) }
@@ -377,9 +452,65 @@ impl Control {
 
     /// Apply the preview's edits as a single transaction. A zero resets just that candidate.
     pub fn set_weights(&mut self, code: &str, changes: &[(&str, f32)]) -> Result<(), WeightError> {
+        self.update_ranking(code, changes, None)
+    }
+
+    pub fn set_ranking(
+        &mut self,
+        code: &str,
+        changes: &[(&str, f32)],
+        placement: &weights::Placement,
+    ) -> Result<(), WeightError> {
+        self.update_ranking(code, changes, Some(placement))
+    }
+
+    fn update_ranking(
+        &mut self,
+        code: &str,
+        changes: &[(&str, f32)],
+        placement: Option<&weights::Placement>,
+    ) -> Result<(), WeightError> {
         use WeightError::*;
         if !weights::valid_code(code) {
             return Err(Invalid);
+        }
+        let mut updates = Vec::new();
+        if let Some(placement) = placement {
+            if !placement.valid() {
+                return Err(Invalid);
+            }
+            let patch = self.files[SMART_SCHEMA].custom_config().get_item("patch");
+            for (key, values) in [(weights::PINS, &placement.pinned), (weights::HIDDEN, &placement.hidden)] {
+                let source = patch.get(key);
+                let mut map = if source.is_null() { Map::new() } else { source.as_map().ok_or(Invalid)?.clone() };
+                if let Some(old) = map.get(code) {
+                    let list = old.as_list().ok_or(Invalid)?;
+                    if !list.iter().all(|v| v.as_str().is_some_and(weights::valid_text)) {
+                        return Err(Invalid);
+                    }
+                }
+                if values.is_empty() {
+                    if map.remove(code).is_none() {
+                        continue;
+                    }
+                } else {
+                    let value = Item::from(values.iter().map(Item::from).collect::<Vec<_>>());
+                    if map.get(code) == Some(&value) {
+                        continue;
+                    }
+                    map.set(code, value);
+                }
+                updates.push((key, Item::from(map)));
+            }
+        }
+        // A manual pin/hide edit takes ownership even if the user later
+        // reconstructs exactly the same list as the one imported.
+        let mut last = None;
+        if !updates.is_empty() {
+            let mut remaining = self.last_pin_import();
+            if remaining.remove(code).is_some() {
+                last = Some(remaining);
+            }
         }
         let mut rules = self.editable_weights()?;
         let mut words = match rules.get(code) {
@@ -402,15 +533,15 @@ impl Control {
                 changed = true;
             }
         }
-        if !changed {
-            return Ok(());
+        if changed {
+            if words.is_empty() {
+                rules.remove(code);
+            } else {
+                rules.set(code, words.into());
+            }
+            updates.push((weights::PATH, Item::from(rules)));
         }
-        if words.is_empty() {
-            rules.remove(code);
-        } else {
-            rules.set(code, words.into());
-        }
-        self.save_weights(rules)
+        self.save_ranking(&updates, last)
     }
 
     /// Add, edit or delete one rule. Commit both halves of a rename together.
@@ -443,11 +574,14 @@ impl Control {
             words.set(text, score.to_string().into());
             rules.set(code, words.into());
         }
-        self.save_weights(rules)
+        self.save_ranking(&[(weights::PATH, Item::from(rules))], None)
     }
 
-    fn save_weights(&mut self, rules: Map) -> Result<(), WeightError> {
+    fn save_ranking(&mut self, updates: &[(&str, Item)], import: Option<Map>) -> Result<(), WeightError> {
         use WeightError::Save;
+        if updates.is_empty() {
+            return Ok(());
+        }
         let mut file = self.files[SMART_SCHEMA].clone();
         let custom = file.custom_config();
         if !custom.is_map("") || !custom.is_map("patch") {
@@ -460,13 +594,23 @@ impl Control {
             Err(ConfigError::NotFound(_)) if file.modified() || custom.root().is_null() => {}
             _ => return Err(Save),
         }
-        let item = Item::from(rules);
-        file.customize(weights::PATH, item.clone());
+        for (key, value) in updates {
+            file.customize(key, value.clone());
+        }
+        if let Some(last) = import {
+            let record = if last.is_empty() { Item::NULL } else { last.into() };
+            if !file.set_customization(LAST_PIN_IMPORT, record) {
+                return Err(Save);
+            }
+        }
         if !file.save_checked() {
             return Err(Save);
         }
         self.files.insert(SMART_SCHEMA, file);
-        self.now.get_mut(SMART_SCHEMA).unwrap().set_item(weights::PATH, item);
+        let current = self.now.get_mut(SMART_SCHEMA).unwrap();
+        for (key, value) in updates {
+            current.set_item(key, value.clone());
+        }
         self.waiting = Some(Effect::Engine);
         Ok(())
     }

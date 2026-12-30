@@ -248,6 +248,129 @@ fn candidate_weights_save_only_the_preview_changes_together() {
 }
 
 #[test]
+fn rank_edits_are_atomic_scoped_and_survive_redeploy() {
+    use rime_config::candidate_weights::{Placement, placements};
+    let ctx = weight_context("rank");
+    let path = ctx.dirs.user.join("smart_pinyin.custom.yaml");
+    let original = "patch:\n  own/key: keep\n  translator/choice/candidate_weights: {m: {吗: 10}}\n  translator/choice/candidate_pins: {ma: [妈]}\n";
+    std::fs::write(&path, original).unwrap();
+    let mut c = Control::open(&ctx);
+    let mut rule = Placement { pinned: vec!["吗".into(), "嘛".into()], hidden: vec!["呒".into(), "a/b".into()] };
+    c.set_ranking("m", &[("吗", 5.25)], &rule).unwrap();
+    assert_eq!(c.waiting.take(), Some(Effect::Engine));
+    let deployed = rime_config::build_config(&ctx.dirs, "smart_pinyin.schema").unwrap();
+    let loaded = Control::open(&ctx);
+    assert_eq!(loaded.placements(), placements(&deployed));
+    assert_eq!(loaded.placements()["m"], rule);
+    assert_eq!(loaded.placements()["ma"].pinned, ["妈"]);
+    assert_eq!(loaded.candidate_weights(), [("m".into(), "吗".into(), 5.25)]);
+    assert_eq!(deployed.get_str("own/key"), Some("keep"));
+    let saved = std::fs::read(&path).unwrap();
+    c.set_ranking("m", &[], &rule).unwrap();
+    assert_eq!(c.waiting, None);
+    rule.hidden.push("吗".into());
+    assert_eq!(c.set_ranking("m", &[("吗", 0.0)], &rule), Err(WeightError::Invalid));
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    c.set_ranking("m", &[], &Placement::default()).unwrap();
+    let deployed = rime_config::build_config(&ctx.dirs, "smart_pinyin.schema").unwrap();
+    let rules = placements(&deployed);
+    assert!(!rules.contains_key("m"));
+    assert_eq!(rules["ma"].pinned, ["妈"]);
+    assert_eq!(Control::open(&ctx).candidate_weights(), loaded.candidate_weights());
+    std::fs::remove_dir_all(ctx.dirs.user.parent().unwrap()).unwrap();
+}
+
+fn ice_rule(code: &str, words: &[&str]) -> weasel_deployer::ice::Rule {
+    use weasel_deployer::ice::{Group, Rule};
+    Rule { code: code.into(), words: words.iter().map(|s| s.to_string()).collect(), group: Group::Single }
+}
+
+#[test]
+fn import_keeps_personal_codes_and_scores_and_undo_survives_restart() {
+    use rime_config::candidate_weights::{Placement, placements};
+    let ctx = weight_context("ice");
+    let path = ctx.dirs.user.join("smart_pinyin.custom.yaml");
+    std::fs::write(&path, "customization: {other: custom}\npatch:\n  own/key: keep\n  translator/choice/candidate_weights: {w: {我: 3}}\n  translator/choice/candidate_pins: {m: [吗]}\n  translator/choice/candidate_hidden: {d: [的]}\n").unwrap();
+    let mut c = Control::open(&ctx);
+    let before = c.placements();
+    let scores = c.candidate_weights();
+    let selected = [
+        ice_rule("m", &["吗", "嘛", "呣", "呒"]), ice_rule("d", &["的", "地"]),
+        ice_rule("w", &["我", "万", "往"]), ice_rule("s", &["是", "时"]), ice_rule("t", &["他", "她"]),
+    ];
+    assert_eq!(c.import_pins(&selected), Ok(3));
+    assert_eq!(c.waiting.take(), Some(Effect::Engine));
+    assert_eq!(c.placements()["m"], before["m"]);
+    assert_eq!(c.placements()["d"], before["d"]);
+    assert_eq!(c.placements()["w"].pinned, ["我", "万", "往"]);
+    assert_eq!(c.candidate_weights(), scores);
+    let deployed = rime_config::build_config(&ctx.dirs, "smart_pinyin.schema").unwrap();
+    assert_eq!(placements(&deployed), c.placements());
+    assert_eq!(deployed.get_str("own/key"), Some("keep"));
+    assert!(!deployed.to_yaml().contains("weasel_rs_ice_pins"));
+    let bytes = std::fs::read(&path).unwrap();
+    let mut c = Control::open(&ctx);
+    assert_eq!(c.import_pins(&selected), Ok(0));
+    assert_eq!(c.waiting, None);
+    assert_eq!(c.pin_import_count(), 3);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let w = c.placements()["w"].clone();
+    c.set_ranking("w", &[("我", 2.0)], &w).unwrap();
+    let s = Placement { pinned: vec!["时".into()], hidden: vec!["是".into()] };
+    c.set_ranking("s", &[], &s).unwrap();
+    let t = c.placements()["t"].clone();
+    c.set_ranking("t", &[], &Placement::default()).unwrap();
+    c.set_ranking("t", &[], &t).unwrap();
+    let mut c = Control::open(&ctx);
+    assert_eq!(c.pin_import_count(), 1);
+    assert_eq!(c.undo_pin_import(), Ok(1));
+    assert_eq!(c.waiting.take(), Some(Effect::Engine));
+    assert_eq!(c.undo_pin_import(), Ok(0));
+    assert_eq!(c.waiting, None);
+    let c = Control::open(&ctx);
+    assert_eq!(c.pin_import_count(), 0);
+    let mut expected = before;
+    expected.insert("s".into(), s);
+    expected.insert("t".into(), t);
+    assert_eq!(c.placements(), expected);
+    assert_eq!(c.candidate_weights(), [("w".into(), "我".into(), 2.0)]);
+    let file = Config::load(&path).unwrap();
+    assert_eq!(file.get_str("customization/other"), Some("custom"));
+    assert!(file.is_null("customization/weasel_rs_ice_pins"));
+    std::fs::remove_dir_all(ctx.dirs.user.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn failed_import_or_external_file_change_cannot_partly_apply_a_batch() {
+    let ctx = weight_context("ice-errors");
+    let mut c = Control::open(&ctx);
+    let path = ctx.dirs.user.join("smart_pinyin.custom.yaml");
+    let t = ice_rule("t", &["他", "她"]);
+    assert_eq!(c.import_pins(&[t.clone(), ice_rule("bad!", &["错"])]), Err(WeightError::Invalid));
+    assert!(!path.exists());
+    assert_eq!(c.import_pins(&[t]), Ok(1));
+    assert_eq!(c.import_pins(&[ice_rule("w", &["我"]), ice_rule("t", &["他"])]), Ok(1));
+    let mut c = Control::open(&ctx);
+    assert_eq!(c.pin_import_count(), 1);
+    let mut custom = Config::load(&path).unwrap();
+    let mut patch = custom.get_map("patch").unwrap();
+    patch.set("translator/choice/candidate_pins", Config::from_yaml("{t: [他, 她], w: [往]}").unwrap().root());
+    custom.set_item("patch", patch.into());
+    assert!(custom.save_to(&path));
+    let external = std::fs::read(&path).unwrap();
+    assert_eq!(c.undo_pin_import(), Err(WeightError::Save));
+    assert_eq!(c.import_pins(&[ice_rule("g", &["个"])]), Err(WeightError::Save));
+    assert_eq!(c.waiting, None);
+    let mut c = Control::open(&ctx);
+    assert_eq!(c.pin_import_count(), 0);
+    assert_eq!(c.undo_pin_import(), Ok(0));
+    assert_eq!(c.placements()["w"].pinned, ["往"]);
+    assert_eq!(c.placements()["t"].pinned, ["他", "她"]);
+    assert_eq!(std::fs::read(&path).unwrap(), external);
+    std::fs::remove_dir_all(ctx.dirs.user.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn candidate_weights_preserve_handwritten_settings_and_reject_invalid_changes() {
     use WeightError::*;
     let ctx = weight_context("errors");

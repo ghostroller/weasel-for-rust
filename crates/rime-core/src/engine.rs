@@ -11,6 +11,7 @@
 use crate::candidate::*;
 use crate::composition::*;
 use crate::env::Env;
+use crate::gear::filters::Placements;
 use crate::gear::switcher::Switcher;
 use crate::key::KeyEvent;
 use crate::menu_builder;
@@ -166,6 +167,7 @@ struct Components {
     processors: Vec<Entry<dyn Processor>>,
     segmentors: Vec<Entry<dyn Segmentor>>,
     translators: Vec<Entry<dyn Translator>>,
+    placements: Placements,
     filters: Vec<Entry<dyn Filter>>,
     formatters: Vec<Rc<dyn Formatter>>,
     post_processors: Vec<Rc<dyn Processor>>,
@@ -319,6 +321,9 @@ impl Engine {
     }
     pub fn schema(&self) -> Rc<Schema> {
         self.schema.borrow().clone()
+    }
+    pub(crate) fn has_placement(&self, input: &str) -> bool {
+        self.components.borrow().placements.get(input).is_some()
     }
     pub fn switcher(&self) -> Option<Rc<Switcher>> {
         self.switcher.borrow().clone()
@@ -787,6 +792,11 @@ impl Engine {
                     m.add_translation(t);
                 }
             }
+            // Match the whole segment, never a prefix of the next code.
+            // Move original candidates before script conversion and deduplication.
+            if let Some(rule) = c.placements.get(&input) {
+                m.add_filter(self, rule);
+            }
             for f in c.filters.iter().filter(|f| f.enabled.get()) {
                 if f.component.applies_to_segment(&segment) {
                     m.add_filter(self, &*f.component);
@@ -865,6 +875,20 @@ impl Engine {
     }
 
     fn initialize_components(&self) {
+        self.initialize_components_with(None);
+    }
+
+    /// Assemble the normal menu for a read-only preview. Only the AI translator
+    /// has private scoring state; no live switcher or typing session is changed.
+    pub(crate) fn preview_schema(&self, schema: Rc<Schema>, translator: Rc<dyn Translator>) {
+        debug_assert!(self.passive);
+        self.clear();
+        *self.schema.borrow_mut() = schema;
+        self.initialize_components_with(Some(translator));
+        self.initialize_options();
+    }
+
+    fn initialize_components_with(&self, preview: Option<Rc<dyn Translator>>) {
         // Old components stop listening before new ones start.
         *self.components.borrow_mut() = Default::default();
         for l in &self.listeners {
@@ -881,7 +905,16 @@ impl Engine {
         }
         self.load(&mut c.processors, "engine/processors", "processor", crate::gear::create_processor);
         self.load(&mut c.segmentors, "engine/segmentors", "segmentor", crate::gear::create_segmentor);
-        self.load(&mut c.translators, "engine/translators", "translator", crate::gear::create_translator);
+        self.load(&mut c.translators, "engine/translators", "translator", |t| {
+            if let Some(translator) = &preview
+                && matches!(t.klass.as_str(), "script_translator" | "r10n_translator")
+                && t.name_space == "translator"
+            {
+                return Some(translator.clone());
+            }
+            crate::gear::create_translator(t)
+        });
+        c.placements = Placements::load(&self.schema().config);
         self.load(&mut c.filters, "engine/filters", "filter", crate::gear::create_filter);
         c.formatters.push(crate::gear::shape::new_formatter(&Ticket::new(self, "", "shape_formatter")));
         c.post_processors.push(crate::gear::shape::new_processor(&Ticket::new(self, "", "shape_processor")));
@@ -893,7 +926,7 @@ impl Engine {
         c.translators.iter().for_each(|x| x.refresh(self));
         c.filters.iter().for_each(|x| x.refresh(self));
     }
-    fn load<T: ?Sized>(&self, out: &mut Vec<Entry<T>>, key: &str, kind: &str, create: fn(&Ticket) -> Option<Rc<T>>) {
+    fn load<T: ?Sized>(&self, out: &mut Vec<Entry<T>>, key: &str, kind: &str, create: impl Fn(&Ticket) -> Option<Rc<T>>) {
         for item in self.schema().config.get_list(key).unwrap_or_default() {
             // either "klass@name_space" or { name: ..., when: condition }
             let (name, condition) = match (item.as_str(), item.as_map()) {

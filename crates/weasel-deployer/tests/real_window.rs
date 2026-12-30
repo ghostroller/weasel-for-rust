@@ -191,15 +191,22 @@ fn edit_candidate_weight_in_settings() {
 #[test]
 #[ignore = "needs a Windows desktop"]
 fn edit_candidate_weight_in_preview() {
+    use rime_config::candidate_weights::{Placement, RankQuery};
     use weasel_ipc::server::{ConnId, Handler, PipeServer, Remote};
     use weasel_ipc::{Message, Request, Response};
 
-    struct Preview(std::sync::mpsc::Sender<()>);
+    struct Preview(std::sync::mpsc::Sender<RankQuery>);
     impl Handler for Preview {
         fn on_message(&mut self, _: ConnId, msg: Message) -> Response {
-            if matches!(msg.request, Request::Call(ref text) if text == "weights\tkk") {
-                let _ = self.0.send(());
-                return Response { result: 1, commit: Some(weasel_ipc::w("weights\t2\nKK\t-5\n看看\t-7\n")), ..Default::default() };
+            if let Request::Call(text) = msg.request && let Some(q) = RankQuery::parse(&text) && q.code == "kk" {
+                let mut rows = if !q.placement.pinned.is_empty() || !q.scores.is_empty() {
+                    String::from("rank\t3\n看看\t-7\t1\nKK\t-5\t2\n")
+                } else {
+                    String::from("rank\t3\nKK\t-5\t1\n看看\t-7\t2\n")
+                };
+                rows.push_str(if q.placement.hidden.is_empty() { "呒\t\t3\n" } else { "呒\t\t0\n" });
+                let _ = self.0.send(q);
+                return Response { result: 1, commit: Some(weasel_ipc::w(&rows)), ..Default::default() };
             }
             Response::default()
         }
@@ -223,8 +230,35 @@ fn edit_candidate_weight_in_preview() {
         let window = d.wait();
         let letters = fill_field(window, HWND::default(), "kk", Some((240.0, 136.0)));
         rx.recv_timeout(Duration::from_secs(5)).expect("the preview requested candidates for kk");
-        fill_field(window, letters, "+5.5", Some((570.0, 381.0))); // second candidate, 看看
+        fill_field(window, letters, "+5.5", Some((466.0, 381.0))); // second candidate, 看看
+        let scored = rx.recv_timeout(Duration::from_secs(5)).expect("preview of score");
+        assert_eq!(scored.scores, [("看看".into(), 5.5)]);
+        click(window, 785.0, 381.0); // pin the same row after it moves to first place
+        click(window, 861.0, 431.0); // hide an unscored custom phrase
+        let draft = loop {
+            let q = rx.recv_timeout(Duration::from_secs(5)).expect("preview of pin and hide");
+            if !q.placement.hidden.is_empty() { break q; }
+        };
+        assert_eq!(draft.scores, scored.scores);
+        assert_eq!(draft.placement.pinned, ["看看"]);
+        assert_eq!(draft.placement.hidden, ["呒"]);
         click(window, 820.0, 663.0);
+        assert_saved_weight(&d, 5.5);
+        let check = |expected: &Placement| {
+            let read = || weasel_deployer::control::Control::open(&d.ctx).placements().remove("kk");
+            let began = Instant::now();
+            while read().as_ref() != Some(expected) && began.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            assert_eq!(read().as_ref(), Some(expected));
+        };
+        check(&draft.placement);
+        click(window, 825.0, 136.0); // manage rules
+        click(window, 358.0, 325.0); // pinned and hidden
+        click(window, 844.0, 474.0); // restore hidden phrase, keep pin
+        check(&Placement { pinned: vec!["看看".into()], hidden: vec![] });
+        click(window, 202.0, 672.0); // undo restore
+        check(&draft.placement);
         assert_saved_weight(&d, 5.5);
         close(window);
         assert_eq!(p.end(), Some(0));

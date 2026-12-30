@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 jonathannzhao
 // SPDX-License-Identifier: GPL-3.0-only
-//! Preview the engine's unadjusted scores. Only the ranking strip moves while typing:
+//! Preview the final merged candidates. Only the ranking strip moves while editing:
 //! a field and its +/- buttons always stay under the user's caret or mouse.
 use super::*;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -16,9 +16,11 @@ const FINAL: Label = Label::new("调整后", "調整後", "New score");
 const ORDER: Label = Label::new("预览名次", "預覽名次", "New rank");
 const SAVE: Label = Label::new("保存调整", "儲存調整", "Save changes");
 
-struct Row {
-    word: String,
-    raw: f32,
+const PENDING: Label = Label::new("正在更新排序…", "正在更新排序…", "Updating preview…");
+const NO_ROWS: Label = Label::new("没有候选词，试试其他输入", "沒有候選詞，試試其他輸入", "No candidates. Try different letters.");
+const TOO_LARGE: Label = Label::new("当前输入的规则过多，请先在管理规则中精简", "目前輸入的規則過多，請先在管理規則中精簡", "Too many rules for this input. Remove some saved rules first.");
+
+struct Score {
     saved: f32,
     draft: String,
 }
@@ -27,77 +29,175 @@ fn signed(score: f32) -> String {
     if score == 0.0 { "0".into() } else { format!("{score:+}") }
 }
 
-impl Row {
+impl Score {
+    fn new(saved: f32) -> Self {
+        Self { saved, draft: signed(saved) }
+    }
+
     fn changed(&self) -> bool {
         parse_score(&self.draft) != Some(self.saved)
     }
+}
 
-    fn score(&self) -> f32 {
-        self.raw + parse_score(&self.draft).unwrap_or(self.saved)
+/// Keep edits even if a new engine response no longer contains that row.
+/// A change in Manage rules supersedes an older unsaved edit of the same value.
+#[derive(Default)]
+struct Edits {
+    scores: std::collections::BTreeMap<String, Score>,
+    original: Placement,
+    placement: Placement,
+}
+
+impl Edits {
+    fn open(&mut self, code: &str, rules: &Rules) {
+        self.merge_placements(rules.placements.get(code).cloned().unwrap_or_default());
+        let mut saved = std::collections::BTreeMap::new();
+        for (c, word, score) in &rules.scores {
+            if c == code {
+                saved.insert(word.clone(), Score::new(*score));
+            }
+        }
+        for (word, edit) in std::mem::take(&mut self.scores) {
+            if edit.changed() && saved.get(&word).map_or(0.0, |s| s.saved) == edit.saved {
+                saved.insert(word, edit);
+            }
+        }
+        self.scores = saved;
+    }
+
+    /// Manage rules may remove a saved pin (or undo that removal) while the
+    /// preview has unsaved changes. Only replace the words changed in Manage.
+    fn merge_placements(&mut self, saved: Placement) {
+        if self.original == saved {
+            return;
+        }
+        if self.original == self.placement {
+            self.placement.clone_from(&saved);
+        } else {
+            let changed = |word: &String| self.original.pinned.contains(word) != saved.pinned.contains(word)
+                || self.original.hidden.contains(word) != saved.hidden.contains(word);
+            for (draft, words) in [
+                (&mut self.placement.pinned, &saved.pinned),
+                (&mut self.placement.hidden, &saved.hidden),
+            ] {
+                draft.retain(|w| !changed(w));
+                // Undo returns a word ahead of the next surviving saved pin.
+                let mut at = draft.len();
+                for word in words.iter().rev() {
+                    if changed(word) {
+                        draft.insert(at, word.clone());
+                    } else if let Some(i) = draft.iter().position(|w| w == word) {
+                        at = i;
+                    }
+                }
+            }
+        }
+        self.original = saved;
+    }
+
+    fn query(&self, code: &str) -> Result<String, Label> {
+        let mut scores = Vec::new();
+        for (word, score) in &self.scores {
+            let value = parse_score(&score.draft).ok_or(INVALID)?;
+            if value != 0.0 {
+                scores.push((word.clone(), value));
+            }
+        }
+        rime_config::candidate_weights::rank_query(code, &scores, &self.placement).ok_or(TOO_LARGE)
+    }
+
+    fn toggle(&mut self, word: &str, pin: bool) {
+        let p = &mut self.placement;
+        let active = if pin { &p.pinned } else { &p.hidden }.iter().any(|w| w == word);
+        p.pinned.retain(|w| w != word);
+        p.hidden.retain(|w| w != word);
+        if !active {
+            if pin {
+                p.pinned.insert(0, word.into());
+            } else {
+                p.hidden.push(word.into());
+            }
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.original != self.placement || self.scores.values().any(Score::changed)
+    }
+
+    fn changes(&self) -> Result<Vec<(&str, f32)>, Label> {
+        self.scores.iter().filter(|(_, s)| s.changed())
+            .map(|(word, s)| Ok((word.as_str(), parse_score(&s.draft).ok_or(INVALID)?))).collect()
+    }
+
+    fn reset(&mut self) {
+        for score in self.scores.values_mut() {
+            score.draft = signed(score.saved);
+        }
+        self.placement.clone_from(&self.original);
     }
 }
 
+struct Row {
+    word: String,
+    raw: Option<f32>,
+    rank: usize,
+    initial: usize,
+}
+
+#[derive(Default)]
 struct Results {
-    code: String,
-    total: usize,
+    truncated: bool,
     rows: Vec<Row>,
+    order: Vec<usize>,
     page: usize,
     strip: usize,
 }
 
-type Drafts = HashMap<String, HashMap<String, (f32, String)>>;
-
 impl Results {
-    fn read(code: &str, reply: &str, rules: &[Rule], drafts: &mut Drafts) -> Result<Self, Label> {
+    /// The server's rank is authoritative, including unscored custom phrases.
+    /// A rank of zero is still editable but never appears in the candidate strip.
+    fn update(&mut self, reply: &str) -> Result<(), Label> {
         let mut lines = reply.lines();
         let header = lines.next().ok_or(OFFLINE)?;
         if header == "disabled" {
             return Err(Label::new("请先启用 AI 拼音和 AI 选词，再刷新预览", "請先啟用 AI 拼音和 AI 選詞，再重新整理預覽", "Enable AI Pinyin and AI ranking, then refresh."));
         }
-        let total = header.strip_prefix("weights\t").and_then(|n| n.parse::<usize>().ok()).ok_or(OFFLINE)?;
-        let saved: HashMap<_, _> = rules.iter().filter(|r| r.0 == code).map(|r| (r.1.as_str(), r.2)).collect();
-        let mut rows = Vec::new();
+        let total = header.strip_prefix("rank\t").and_then(|n| n.parse::<usize>().ok()).ok_or(OFFLINE)?;
+        let mut incoming = Vec::new();
+        let mut indices = HashMap::new();
+        let mut ranks = std::collections::HashSet::new();
         for line in lines {
-            let (word, raw) = line.split_once('\t').ok_or(OFFLINE)?;
-            let raw = parse_score(raw).ok_or(OFFLINE)?;
-            if !valid_text(word) || rows.len() >= total {
+            let (word, rest) = line.split_once('\t').ok_or(OFFLINE)?;
+            let (score, rank) = rest.split_once('\t').ok_or(OFFLINE)?;
+            let raw = if score.is_empty() { None } else { Some(parse_score(score).ok_or(OFFLINE)?) };
+            let rank = rank.parse::<usize>().map_err(|_| OFFLINE)?;
+            if !valid_text(word) || incoming.len() >= total || indices.insert(word, incoming.len()).is_some()
+                || (rank != 0 && !ranks.insert(rank)) {
                 return Err(OFFLINE);
             }
-            let saved = saved.get(word).copied().unwrap_or_default();
-            rows.push(Row { word: word.into(), raw, saved, draft: signed(saved) });
+            incoming.push(Some(Row { word: word.into(), raw, rank, initial: rank }));
         }
-        if rows.is_empty() {
-            return Err(Label::new("没有可评分的候选词，试试其他输入", "沒有可評分的候選詞，試試其他輸入", "No scored candidates. Try different letters."));
+        if incoming.is_empty() && self.rows.is_empty() {
+            return Err(NO_ROWS);
         }
-        // A later manual change takes precedence over an older unsaved preview.
-        if let Some(changes) = drafts.get_mut(code) {
-            for row in &mut rows {
-                if let Some((old, draft)) = changes.remove(&row.word) && row.saved == old {
-                    row.draft = draft;
+        // Never move the field under the caret or reassign a held button.
+        self.truncated = incoming.len() < total;
+        for row in &mut self.rows {
+            if let Some(&i) = indices.get(row.word.as_str()) {
+                let fresh = incoming[i].take().unwrap();
+                row.rank = fresh.rank;
+                if fresh.raw.is_some() || fresh.rank != 0 {
+                    row.raw = fresh.raw;
                 }
+            } else {
+                row.rank = 0;
             }
         }
-        Ok(Self { code: code.into(), total, rows, page: 0, strip: 0 })
-    }
-
-    fn order(&self) -> Vec<usize> {
-        // Parse once per row. Keep the engine's order for ties, including
-        // scores that look identical when rounded for display.
-        let scores: Vec<_> = self.rows.iter().map(Row::score).collect();
-        let mut order: Vec<_> = (0..self.rows.len()).collect();
-        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
-        order
-    }
-
-    fn changes(&self) -> Result<Vec<(&str, f32)>, Label> {
-        self.rows.iter().filter(|row| row.changed()).map(|r| Ok((r.word.as_str(), parse_score(&r.draft).ok_or(INVALID)?))).collect()
-    }
-
-    fn reset(&mut self) {
-        for row in &mut self.rows {
-            row.draft = signed(row.saved);
-        }
-        self.strip = 0;
+        self.rows.extend(incoming.into_iter().flatten());
+        self.order = (0..self.rows.len()).filter(|&i| self.rows[i].rank != 0).collect();
+        self.order.sort_unstable_by_key(|&i| self.rows[i].rank);
+        self.strip = self.strip.min(self.order.len().saturating_sub(1) / STRIP);
+        Ok(())
     }
 }
 
@@ -107,7 +207,7 @@ enum Query {
     Idle,
     Delay(f64),
     Waiting(Receiver<Option<String>>),
-    Ready(Results),
+    Ready,
     Failed(Label),
 }
 
@@ -116,23 +216,28 @@ pub(super) struct Preview {
     started: bool,
     code: String,
     query: Query,
-    drafts: Drafts,
+    results: Results,
+    drafts: HashMap<String, Edits>,
     saved: bool,
 }
 
 impl Preview {
+    pub(super) fn edits_placement(&self, code: &str) -> bool {
+        self.drafts.get(code).is_some_and(|d| d.original != d.placement)
+    }
+
     pub(super) fn refresh(&mut self) {
-        if let Query::Ready(results) = std::mem::take(&mut self.query) {
-            for row in results.rows.into_iter().filter(Row::changed) {
-                self.drafts.entry(results.code.clone()).or_default().insert(row.word, (row.saved, row.draft));
-            }
-        }
+        self.query = Query::Idle;
+        self.results = Results::default();
         self.saved = false;
+        self.drafts.retain(|_, edits| edits.changed());
     }
 
     pub(super) fn cancel(&mut self) -> bool {
-        if let Query::Ready(results) = &mut self.query && results.rows.iter().any(Row::changed) {
-            results.reset();
+        if let Some(edits) = self.drafts.get_mut(self.code.trim()) && edits.changed() {
+            edits.reset();
+            self.results.strip = 0;
+            self.query = Query::Delay(0.0);
         } else if !self.code.is_empty() {
             self.refresh();
             self.code.clear();
@@ -143,18 +248,23 @@ impl Preview {
     }
 
     pub(super) fn save(&mut self, control: &mut Control) -> Result<(), Label> {
-        if let Query::Ready(results) = &mut self.query {
-            control.set_weights(&results.code, &results.changes()?).map_err(failure)?;
-            for row in &mut results.rows {
-                row.saved = parse_score(&row.draft).unwrap_or(row.saved);
+        let code = self.code.trim();
+        if let Some(edits) = self.drafts.get_mut(code) {
+            // Saving can win the race with a debounced request. Check the same
+            // per-input transport limit before writing any changes.
+            edits.query(code)?;
+            control.set_ranking(code, &edits.changes()?, &edits.placement).map_err(failure)?;
+            edits.original.clone_from(&edits.placement);
+            for score in edits.scores.values_mut() {
+                score.saved = parse_score(&score.draft).unwrap_or(score.saved);
             }
-            results.reset();
+            edits.reset();
             self.saved = true;
         }
         Ok(())
     }
 
-    fn poll(&mut self, ui: &mut Ui, work: &Work, rules: &[Rule]) {
+    fn poll(&mut self, ui: &mut Ui, work: &Work, rules: &Rules) {
         let code = self.code.trim();
         if code.is_empty() {
             return;
@@ -164,6 +274,7 @@ impl Preview {
             return;
         }
         if matches!(self.query, Query::Idle) {
+            self.drafts.entry(code.into()).or_default().open(code, rules);
             self.query = Query::Delay(ui.now + 0.15);
         }
         if let Query::Delay(due) = self.query {
@@ -171,15 +282,33 @@ impl Preview {
                 ui.after((due - ui.now) as f32);
                 return;
             }
+            let query = match self.drafts[code].query(code) {
+                Ok(query) => query,
+                Err(_) if self.results.rows.is_empty() && self.drafts[code].scores.values().any(|s| parse_score(&s.draft).is_none()) => {
+                    // A partial number is still a draft. Fetch the rows so it
+                    // can be fixed when switching back from another input.
+                    let mut initial = Edits::default();
+                    initial.open(code, rules);
+                    let Ok(q) = initial.query(code) else {
+                        self.query = Query::Failed(TOO_LARGE);
+                        return;
+                    };
+                    q
+                }
+                Err(error) => {
+                    self.query = Query::Failed(error);
+                    return;
+                }
+            };
             let (send, receive) = mpsc::channel();
-            work.add(Job::Candidates(code.into(), send));
+            work.add(Job::Candidates(query, send));
             self.query = Query::Waiting(receive);
         }
         if let Query::Waiting(reply) = &self.query {
             self.query = match reply.try_recv() {
-                Err(TryRecvError::Empty) => return ui.after(0.04),
-                Ok(Some(text)) => match Results::read(code, &text, rules, &mut self.drafts) {
-                    Ok(results) => Query::Ready(results),
+                Err(TryRecvError::Empty) => return ui.after(0.025),
+                Ok(Some(text)) => match self.results.update(&text) {
+                    Ok(()) => Query::Ready,
                     Err(message) => Query::Failed(message),
                 },
                 _ => Query::Failed(OFFLINE),
@@ -187,15 +316,15 @@ impl Preview {
         }
     }
 
-    pub(super) fn draw(&mut self, ui: &mut Ui, lang: UiLang, work: &Work, rules: &[Rule], error: Option<Label>) -> Option<Action> {
+    pub(super) fn draw(&mut self, ui: &mut Ui, lang: UiLang, work: &Work, rules: &Rules, error: Option<Label>) -> Option<Action> {
         let t = ui.theme;
         card(ui, Area { h: 130.0, ..PAGE });
         let body = Area::new(PAGE.x, 246.0, PAGE.w, 454.0);
         card(ui, body);
         if !self.started {
             self.started = true;
-            if let Some(rule) = rules.first() {
-                self.code.clone_from(&rule.0);
+            if let Some(code) = rules.scores.first().map(|r| &r.0).or_else(|| rules.placements.keys().min()) {
+                self.code.clone_from(code);
             }
         }
         let label = |y| Area::new(136.0, y, 82.0, 40.0);
@@ -221,8 +350,10 @@ impl Preview {
         let live = Label::new("实时排序", "即時排序", "Preview");
         ui.say(label(174.0), live.get(lang), Type::bold(14.0), Align::Left, t.text);
         let heads = [
-            (176.0, 130.0, WORD, Align::Left), (320.0, 120.0, RAW, Align::Center),
-            (466.0, 208.0, SCORE, Align::Center), (682.0, 100.0, FINAL, Align::Center), (790.0, 100.0, ORDER, Align::Center),
+            (172.0, 106.0, WORD, Align::Left), (280.0, 92.0, RAW, Align::Center),
+            (376.0, 180.0, SCORE, Align::Center), (559.0, 92.0, FINAL, Align::Center),
+            (654.0, 88.0, ORDER, Align::Center),
+            (748.0, 147.0, Label::new("操作", "操作", "Actions"), Align::Center),
         ];
         ui.p.fill(Area::new(128.0, 260.0, 772.0, 38.0), 8.0, t.back);
         for (x, w, title, align) in heads {
@@ -230,43 +361,51 @@ impl Preview {
         }
         ui.p.fill(Area::new(136.0, 619.0, 756.0, 1.0), 0.0, t.line);
 
-        if let Query::Ready(results) = &mut self.query {
-            let count = if results.total > results.rows.len() {
-                format!("{} / {}", results.rows.len(), results.total)
-            } else {
-                results.total.to_string()
-            };
-            let title = Label::new("个候选词 · 无前文", "個候選詞 · 無前文", "candidates · No prior text");
-            let count_box = Area::new(492.0, 116.0, 250.0, 40.0);
-            ui.p.text(count_box, &format!("{count} {}", title.get(lang)), Type::new(13.0), Align::Left, t.dim);
-            if results.total > results.rows.len() {
-                ui.hint(count_box, Label::new("仅预览返回的部分候选词", "僅預覽傳回的部分候選詞", "Only the returned candidates are previewed.").get(lang));
+        if !self.results.rows.is_empty() {
+            let code = self.code.trim();
+            let edits = self.drafts.get_mut(code).unwrap();
+            let results = &mut self.results;
+            if results.table(ui, lang, code, edits) {
+                // Drop the previous receiver as soon as any field changes, not
+                // just when the new request goes out. Late replies cannot win.
+                self.query = Query::Delay(ui.now + 0.075);
+                self.saved = false;
+                results.strip = 0;
+                ui.more();
             }
-            results.table(ui, lang);
-            let dirty = results.rows.iter().any(Row::changed);
-            let valid = results.rows.iter().all(|r| parse_score(&r.draft).is_some());
-            self.saved &= !dirty;
+            let valid = edits.scores.values().all(|s| parse_score(&s.draft).is_some());
+            let dirty = edits.changed();
+            if valid && matches!(self.query, Query::Ready) {
+                results.rank(ui, lang, &edits.placement);
+            } else {
+                let waiting = if valid && !matches!(self.query, Query::Failed(_)) { PENDING.get(lang) } else { "—" };
+                ui.p.text(Area::new(220.0, 174.0, 650.0, 40.0), waiting, Type::new(14.0), Align::Left, t.dim);
+            }
             let (tip, color) = if !valid {
                 (INVALID, t.bad)
             } else if let Some(error) = error {
                 (error, t.bad)
+            } else if let Query::Failed(message) = self.query {
+                (message, t.bad)
             } else if dirty {
-                (Label::new("仅预览，保存后生效。填 0 可移除加减分", "僅預覽，儲存後生效。填 0 可移除加減分", "Preview only. Save to apply. Set to 0 to remove."), t.dim)
+                (Label::new("保存后生效。填 0 可取消加减分", "儲存後生效。填 0 可取消加減分", "Save to apply. Use 0 to clear a score."), t.dim)
             } else if self.saved {
                 (Label::new("调整已保存", "調整已儲存", "Changes saved"), t.good)
             } else {
-                (Label::new("按原始分排列。输入分数或点 − / + 调整", "按原始分排列。輸入分數或點 − / + 調整", "In base order. Type a score or use − / +."), t.dim)
+                (Label::new("点上方候选词定位，可在「管理规则」中恢复隐藏词", "點上方候選詞定位，可在「管理規則」中恢復隱藏詞", "Click a candidate above. Restore hidden words in Manage rules."), t.dim)
             };
-            ui.say(Area::new(304.0, 643.0, 340.0, 40.0), tip.get(lang), Type::new(12.5), Align::Left, color);
+            ui.say(Area::new(304.0, 643.0, if dirty { 340.0 } else { 432.0 }, 40.0), tip.get(lang), Type::new(12.5), Align::Left, color);
             if dirty && link(ui, Area::new(648.0, 643.0, 86.0, 40.0), "preview_reset", Label::new("撤销调整", "復原調整", "Revert").get(lang)) {
-                results.reset();
+                edits.reset();
+                results.strip = 0;
+                self.query = Query::Delay(0.0);
                 ui.more();
-            } else if save_button(ui, lang, dirty && valid) {
+            } else if save_button(ui, lang, dirty && valid && !matches!(self.query, Query::Failed(_))) {
                 return Some(Action::Apply);
             }
         } else {
             let message = match self.query {
-                Query::Idle => Label::new("输入字母，查看候选词和原始分", "輸入字母，查看候選詞和原始分", "Type letters to see candidates and their base scores."),
+                Query::Idle => Label::new("输入字母，查看最终候选顺序", "輸入字母，查看最終候選順序", "Type letters to preview candidates in order."),
                 Query::Failed(message) => message,
                 _ => Label::new("正在读取候选词…", "正在讀取候選詞…", "Loading candidates…"),
             };
@@ -296,75 +435,127 @@ fn save_button(ui: &mut Ui, lang: UiLang, enabled: bool) -> bool {
 }
 
 impl Results {
-    fn table(&mut self, ui: &mut Ui, lang: UiLang) {
+    fn table(&mut self, ui: &mut Ui, lang: UiLang, code: &str, edits: &mut Edits) -> bool {
         let t = ui.theme;
-        let pages = self.rows.len().div_ceil(PER_PAGE);
+        let pages = self.rows.len().div_ceil(PER_PAGE).max(1);
         if ui.input.inside && Area::new(128.0, 300.0, 772.0, 315.0).has(ui.input.x, ui.input.y) && ui.input.wheel != 0.0 {
             self.page = self.page.saturating_add_signed(ui.input.wheel.signum() as isize).min(pages - 1);
         }
+        let a = Area::new(136.0, 646.0, 150.0, 34.0);
+        pager(ui, lang, "raw_pager", &mut self.page, pages, a);
+        ui.p.text(a, &format!("{} / {pages}", self.page + 1), Type::new(13.0), Align::Center, t.dim);
         let start = self.page * PER_PAGE;
-        for (i, row) in self.rows.iter_mut().enumerate().skip(start).take(PER_PAGE) {
+        let mut changed = false;
+        for (i, row) in self.rows.iter().enumerate().skip(start).take(PER_PAGE) {
             let y = 306.0 + (i - start) as f32 * 50.0;
             if i != start {
                 ui.p.fill(Area::new(136.0, y, 756.0, 1.0), 0.0, t.line.fade(0.7));
             }
             let number = Area::new(137.0, y, 30.0, 50.0);
-            let word = Area::new(176.0, y, 143.0, 50.0);
+            let word = Area::new(172.0, y, 106.0, 50.0);
+            let pinned = edits.placement.pinned.contains(&row.word);
+            let hidden = edits.placement.hidden.contains(&row.word);
+            let color = if hidden { t.dim } else if pinned { t.accent } else { t.text };
             ui.p.text(number, &(i + 1).to_string(), Type::new(12.5), Align::Left, t.dim);
-            ui.p.text(word, &row.word, Type::bold(16.0), Align::Left, t.text);
+            ui.p.text(word, &row.word, Type::bold(16.0), Align::Left, color);
             ui.hint(word, &row.word);
-            let base = Area::new(320.0, y, 120.0, 50.0);
-            ui.p.text(base, &format!("{:.3}", row.raw), Type::new(14.0), Align::Center, t.dim);
-            ui.hint(base, &row.raw.to_string());
-            let name = format!("adjust:{}:{}", self.code, row.word);
-            let a = Area::new(516.0, y + 7.0, 108.0, 36.0);
-            let before = row.draft.clone();
-            ui.edit_ascii(id(&name, 0), a, &mut row.draft, "0");
-            ui.hint(a, Label::new("支持正数、负数和小数。填 0 可移除调整", "支援正數、負數和小數。填 0 可移除調整", "Enter a signed number. Use 0 to remove the adjustment.").get(lang));
-            for (j, (x, icon, hint, step)) in [
-                (474.0, Icon::Minus, Label::new("减 1 分", "減 1 分", "Subtract 1 point"), -1.0),
-                (632.0, Icon::Plus, Label::new("加 1 分", "加 1 分", "Add 1 point"), 1.0),
-            ].into_iter().enumerate() {
-                if icon_button(ui, id(&name, j + 1), Area::new(x, y + 7.0, 36.0, 36.0), icon, hint.get(lang), false) {
-                    row.draft = signed(parse_score(&row.draft).unwrap_or(row.saved) + step);
+            let name = format!("adjust:{code}:{}", row.word);
+            let base = Area::new(280.0, y, 92.0, 50.0);
+            let final_score = Area::new(559.0, y, 92.0, 50.0);
+            if let Some(raw) = row.raw {
+                ui.p.text(base, &format!("{raw:.3}"), Type::new(14.0), Align::Center, t.dim);
+                ui.hint(base, &raw.to_string());
+                let score = edits.scores.entry(row.word.clone()).or_insert_with(|| Score::new(0.0));
+                let a = Area::new(422.0, y + 7.0, 88.0, 36.0);
+                let before = score.draft.clone();
+                ui.edit_ascii(id(&name, 0), a, &mut score.draft, "0");
+                ui.hint(a, Label::new("支持正数、负数和小数。填 0 可移除调整", "支援正數、負數和小數。填 0 可移除調整", "Enter a signed number. Use 0 to remove the adjustment.").get(lang));
+                for (j, (x, icon, hint, step)) in [
+                    (379.0, Icon::Minus, Label::new("减 1 分", "減 1 分", "Subtract 1 point"), -1.0),
+                    (517.0, Icon::Plus, Label::new("加 1 分", "加 1 分", "Add 1 point"), 1.0),
+                ].into_iter().enumerate() {
+                    if icon_button(ui, id(&name, j + 1), Area::new(x, y + 7.0, 36.0, 36.0), icon, hint.get(lang), false) {
+                        score.draft = signed(parse_score(&score.draft).unwrap_or(score.saved) + step);
+                    }
                 }
-            }
-            if row.draft != before {
-                self.strip = 0;
-                ui.more();
-            }
-            let score = Area::new(682.0, y, 100.0, 50.0);
-            if let Some(delta) = parse_score(&row.draft) {
-                let color = if delta > 0.0 { t.accent } else if delta < 0.0 { t.bad } else { t.text };
-                ui.p.text(score, &format!("{:.3}", row.score()), Type { size: 14.0, bold: delta != 0.0 }, Align::Center, color);
-                ui.hint(score, &row.score().to_string());
+                changed |= score.draft != before;
+                if let Some(delta) = parse_score(&score.draft) {
+                    let ink = if delta > 0.0 { t.accent } else if delta < 0.0 { t.bad } else { t.text };
+                    ui.p.text(final_score, &format!("{:.3}", raw + delta), Type { size: 14.0, bold: delta != 0.0 }, Align::Center, ink);
+                    ui.hint(final_score, &(raw + delta).to_string());
+                } else {
+                    ui.p.stroke(a, 8.0, 1.5, t.bad);
+                    ui.p.text(final_score, "—", Type::new(14.0), Align::Center, t.bad);
+                }
             } else {
-                ui.p.stroke(a, 8.0, 1.5, t.bad);
-                ui.p.text(score, "—", Type::new(14.0), Align::Center, t.bad);
+                let no_score = Label::new("无 AI 评分", "無 AI 評分", "No AI score");
+                ui.p.text(base, "—", Type::new(14.0), Align::Center, t.faint);
+                ui.p.text(Area::new(376.0, y, 180.0, 50.0), no_score.get(lang), Type::new(12.5), Align::Center, t.dim);
+                ui.p.text(final_score, "—", Type::new(14.0), Align::Center, t.faint);
+                ui.hint(Area::new(280.0, y, 371.0, 50.0), Label::new("没有 AI 分数的候选也可置顶或隐藏", "沒有 AI 分數的候選也可置頂或隱藏", "Candidates without AI scores can also be pinned or hidden.").get(lang));
             }
-        }
 
-        let order = self.order();
-        for (rank, &index) in order.iter().enumerate() {
-            if (start..start + PER_PAGE).contains(&index) {
-                let box_ = Area::new(808.0, 316.0 + (index - start) as f32 * 50.0, 64.0, 30.0);
-                let (arrow, color) = if rank < index { ("↑ ", t.good) } else if rank > index { ("↓ ", t.bad) } else { ("", t.dim) };
-                if rank != index {
-                    ui.p.fill(box_, 8.0, t.card.mix(color, if t.dark { 0.2 } else { 0.09 }));
+            let pin = Label::new("置顶", "置頂", "Pin");
+            let hide = Label::new("隐藏", "隱藏", "Hide");
+            let pin_hint = Label::new("移到第一位，之前置顶的候选依次后移", "移到第一位，之前置頂的候選依次後移", "Move to first place, ahead of previously pinned words.");
+            let hide_hint = Label::new("仅在输入这些字母时隐藏，并取消置顶", "僅在輸入這些字母時隱藏，並取消置頂", "Hide only for these letters and clear any pin.");
+            for (j, (x, active, label, hint)) in [
+                (748.0, pinned, if pinned { UNPIN } else { pin }, if pinned { UNPIN } else { pin_hint }),
+                (829.0, hidden, if hidden { RESTORE } else { hide }, if hidden { RESTORE } else { hide_hint }),
+            ].into_iter().enumerate() {
+                let a = Area::new(x, y + 9.0, if j == 0 { 74.0 } else { 64.0 }, 32.0);
+                let touch = ui.touch(id(&name, j + 3), a);
+                let fill = if active { t.soft } else { t.back };
+                let ink = if active { t.accent } else { t.dim };
+                ui.p.fill(a, 8.0, fill.mix(t.accent, touch.warm * 0.12));
+                ui.p.text(a, label.get(lang), Type { size: 13.0, bold: active }, Align::Center, ink.mix(t.accent, touch.warm));
+                ui.hint(a, hint.get(lang));
+                if touch.clicked {
+                    edits.toggle(&row.word, j == 0);
+                    changed = true;
                 }
-                ui.p.text(box_, &format!("{arrow}{}", rank + 1), Type::bold(14.0), Align::Center, color);
             }
         }
-        for (slot, &index) in order.iter().skip(self.strip * STRIP).take(STRIP).enumerate() {
-            let position = self.strip * STRIP + slot;
+        changed
+    }
+
+    fn rank(&mut self, ui: &mut Ui, lang: UiLang, placement: &Placement) {
+        let t = ui.theme;
+        let count = self.order.len();
+        let title = Label::new("个候选词 · 无前文", "個候選詞 · 無前文", "candidates · No prior text");
+        let count_box = Area::new(492.0, 116.0, 250.0, 40.0);
+        let partial = self.truncated || count == rime_config::candidate_weights::RANK_LIMIT;
+        let more = if partial { "+" } else { "" };
+        ui.p.text(count_box, &format!("{count}{more} {}", title.get(lang)), Type::new(13.0), Align::Left, t.dim);
+        ui.hint(count_box, Label::new("预览不带前文，最多显示前 200 项。实际输入时前文可能影响排序", "預覽不帶前文，最多顯示前 200 項。實際輸入時前文可能影響排序", "Up to 200 candidates with no prior text. Preceding text can affect the order.").get(lang));
+        for (slot, row) in self.rows.iter().skip(self.page * PER_PAGE).take(PER_PAGE).enumerate() {
+            let a = Area::new(666.0, 316.0 + slot as f32 * 50.0, 64.0, 30.0);
+            if row.rank == 0 {
+                let hidden = Label::new("已隐藏", "已隱藏", "Hidden");
+                let status = if placement.hidden.contains(&row.word) { hidden.get(lang) } else { "—" };
+                ui.p.text(a, status, Type::new(12.5), Align::Center, t.dim);
+            } else {
+                let (arrow, color) = if row.initial == 0 || row.rank < row.initial { ("↑ ", t.good) }
+                    else if row.rank > row.initial { ("↓ ", t.bad) } else { ("", t.dim) };
+                if row.rank != row.initial {
+                    ui.p.fill(a, 8.0, t.card.mix(color, if t.dark { 0.2 } else { 0.09 }));
+                }
+                ui.p.text(a, &format!("{arrow}{}", row.rank), Type::bold(14.0), Align::Center, color);
+            }
+        }
+        if self.order.is_empty() {
+            let msg = Label::new("没有可见候选，可在下方恢复", "沒有可見候選，可在下方恢復", "No visible candidates. Restore a word below.");
+            ui.p.text(Area::new(220.0, 174.0, 650.0, 40.0), msg.get(lang), Type::new(14.0), Align::Left, t.dim);
+        }
+        for (slot, &index) in self.order.iter().skip(self.strip * STRIP).take(STRIP).enumerate() {
             let a = Area::new(220.0 + slot as f32 * 118.0, 173.0, 110.0, 42.0);
             let row = &self.rows[index];
             let hit = ui.touch(id("preview_result", index), a);
-            let top = position == 0;
+            let top = row.rank == 1;
             ui.p.fill(a, 9.0, if top { t.accent } else { t.back.mix(t.soft, hit.warm) });
             let digit = Area { x: a.x + 5.0, w: 29.0, ..a };
             let word = Area { x: a.x + 35.0, w: a.w - 42.0, ..a };
-            ui.p.text(digit, &(position + 1).to_string(), Type::new(12.0), Align::Center, if top { t.on_accent } else { t.dim });
+            ui.p.text(digit, &row.rank.to_string(), Type::new(12.0), Align::Center, if top { t.on_accent } else { t.dim });
             ui.p.text(word, &row.word, Type::bold(15.0), Align::Left, if top { t.on_accent } else { t.text });
             ui.hint(a, &format!("{}  ·  {}", row.word, Label::new("定位到候选词", "定位到候選詞", "Go to candidate").get(lang)));
             if hit.clicked {
@@ -372,14 +563,11 @@ impl Results {
                 ui.more();
             }
         }
-        pager(ui, lang, "sorted_pager", &mut self.strip, order.len().div_ceil(STRIP), Area::new(820.0, 177.0, 72.0, 34.0));
-        let a = Area::new(136.0, 646.0, 150.0, 34.0);
-        ui.p.text(a, &format!("{} / {pages}", self.page + 1), Type::new(13.0), Align::Center, t.dim);
-        pager(ui, lang, "raw_pager", &mut self.page, pages, a);
+        pager(ui, lang, "sorted_pager", &mut self.strip, self.order.len().div_ceil(STRIP).max(1), Area::new(820.0, 177.0, 72.0, 34.0));
     }
 }
 
-fn pager(ui: &mut Ui, lang: UiLang, name: &str, page: &mut usize, pages: usize, a: Area) {
+pub(super) fn pager(ui: &mut Ui, lang: UiLang, name: &str, page: &mut usize, pages: usize, a: Area) {
     for (j, (x, icon, hint, next)) in [
         (a.x, Icon::ChevronLeft, Label::new("上一页", "上一頁", "Previous page"), page.saturating_sub(1)),
         (a.x + a.w - 34.0, Icon::ChevronRight, Label::new("下一页", "下一頁", "Next page"), (*page + 1).min(pages - 1)),
@@ -397,62 +585,148 @@ fn pager(ui: &mut Ui, lang: UiLang, name: &str, page: &mut usize, pages: usize, 
 mod tests {
     use super::*;
 
-    const REPLY: &str = "weights\t3\nKK\t-5\nkk\t-6\n看看\t-7\n";
-
-    #[test]
-    fn drafts_replace_saved_scores_and_do_not_reorder_the_fields() {
-        let rules = [("kk".into(), "看看".into(), 5.0), ("kan".into(), "KK".into(), 9.0)];
-        let mut r = Results::read("kk", REPLY, &rules, &mut Drafts::new()).unwrap();
-        assert_eq!((r.rows[2].raw, r.rows[2].score()), (-7.0, -2.0));
-        assert_eq!(r.order(), [2, 0, 1]);
-        assert!(r.changes().unwrap().is_empty());
-        r.rows[2].draft = "0".into();
-        r.rows[0].draft = "-1.5".into();
-        assert_eq!(r.order(), [1, 0, 2]);
-        assert_eq!(r.changes().unwrap(), [("KK", -1.5), ("看看", 0.0)]);
-        r.rows[0].draft = "-".into();
-        assert!(r.changes().is_err());
-        assert_eq!(r.rows[0].draft, "-");
-        r.reset();
-        assert_eq!(r.order(), [2, 0, 1]);
-        assert_eq!(r.rows[2].draft, "+5");
-    }
-
-    #[test]
-    fn ties_keep_engine_order_and_rounding_never_decides() {
-        let mut r = Results::read("kk", REPLY, &[], &mut Drafts::new()).unwrap();
-        r.rows[2].draft = "2".into();
-        assert_eq!(r.order(), [0, 2, 1]);
-        r.rows[2].draft = "2.0001".into();
-        assert_eq!(r.order(), [2, 0, 1]);
-    }
-
-    #[test]
-    fn typing_again_drops_late_replies_and_keeps_each_inputs_edits_separate() {
-        let (tx, rx) = mpsc::channel();
-        let mut preview = Preview { code: "k".into(), query: Query::Waiting(rx), ..Default::default() };
-        preview.refresh();
-        assert!(tx.send(Some(REPLY.into())).is_err());
-        let mut kk = Results::read("kk", REPLY, &[], &mut preview.drafts).unwrap();
-        kk.rows[0].draft = "-2".into();
-        preview.query = Query::Ready(kk);
-        preview.refresh();
-        let other = Results::read("kkan", REPLY, &[], &mut preview.drafts).unwrap();
-        assert!(other.changes().unwrap().is_empty());
-        let kk = Results::read("kk", REPLY, &[], &mut preview.drafts).unwrap();
-        assert_eq!(kk.changes().unwrap(), [("KK", -2.0)]);
-        preview.query = Query::Ready(kk);
-        preview.refresh();
-        let after_manual_edit = [("kk".into(), "KK".into(), 3.0)];
-        let kk = Results::read("kk", REPLY, &after_manual_edit, &mut preview.drafts).unwrap();
-        assert!(kk.changes().unwrap().is_empty());
-        assert_eq!(kk.rows[0].draft, "+3");
-    }
-
-    #[test]
-    fn failed_or_unsupported_queries_never_offer_edits() {
-        for text in ["", "disabled\n", "weights\t0\n", "weights\t1\nkk\tNaN\n", "weights\t1\nkk"] {
-            assert!(Results::read("kk", text, &[], &mut Drafts::new()).is_err());
+    fn saved() -> Rules {
+        Rules {
+            scores: vec![("m".into(), "吗".into(), 10.0), ("ma".into(), "吗".into(), 2.5)],
+            placements: HashMap::new(),
+            undoable: 0,
         }
+    }
+
+    #[test]
+    fn live_order_keeps_unscored_custom_phrases_and_never_moves_the_editor() {
+        let mut r = Results::default();
+        r.update("rank\t4\n呒\t\t1\n呣\t\t2\n吗\t-11.733\t3\n没\t-8.22\t4\n").unwrap();
+        assert_eq!(r.order, [0, 1, 2, 3]);
+        assert!(r.rows[0].raw.is_none());
+        assert_eq!(r.rows[2].raw, Some(-11.733));
+        r.update("rank\t4\n吗\t-11.733\t1\n呣\t\t2\n没\t-8.22\t3\n呒\t\t0\n").unwrap();
+        assert_eq!(r.order, [2, 1, 3]);
+        assert_eq!(r.rows[2].word, "吗");
+        assert_eq!((r.rows[2].initial, r.rows[2].rank), (3, 1));
+        assert_eq!(r.rows[0].rank, 0);
+        r.update("rank\t4\n吗\t-11.733\t0\n没\t-8.22\t0\n呒\t\t0\n呣\t\t0\n").unwrap();
+        assert!(r.order.is_empty());
+        assert_eq!(r.rows.len(), 4);
+    }
+
+    #[test]
+    fn rules_beyond_the_visible_limit_remain_editable_when_a_word_returns() {
+        let mut r = Results::default();
+        let body: String = (1..=200).map(|n| format!("词{n}\t\t{n}\n")).collect();
+        r.update(&format!("rank\t202\n{body}隐藏\t\t0\n未匹配\t\t0\n")).unwrap();
+        assert_eq!(r.order.len(), 200);
+        assert_eq!(r.rows.len(), 202);
+        assert!(!r.truncated);
+        r.page = 33;
+        let next: String = (1..200).map(|n| format!("词{n}\t\t{}\n", n + 1)).collect();
+        r.update(&format!("rank\t201\n隐藏\t\t1\n{next}未匹配\t\t0\n")).unwrap();
+        assert_eq!(r.order.len(), 200);
+        assert_eq!(r.order[0], 200);
+        assert_eq!(r.rows[199].rank, 0);
+        assert_eq!(r.rows[200].word, "隐藏");
+        assert_eq!(r.rows[201].word, "未匹配");
+        assert_eq!(r.page, 33);
+        r.update(&format!("rank\t205\n{body}")).unwrap();
+        assert!(r.truncated);
+        assert_eq!(r.rows[200].rank, 0);
+    }
+
+    #[test]
+    fn pin_hide_restore_and_scores_share_an_exact_input_and_one_revert() {
+        let mut e = Edits::default();
+        e.open("m", &saved());
+        e.toggle("呣", true);
+        e.toggle("吗", true);
+        assert_eq!(e.query("m").unwrap(), "rank\tm\np\t吗\np\t呣\ns\t吗\t10\n");
+        e.toggle("呣", false);
+        assert_eq!(e.query("m").unwrap(), "rank\tm\np\t吗\nh\t呣\ns\t吗\t10\n");
+        e.toggle("呣", false);
+        e.toggle("吗", false);
+        e.toggle("吗", true);
+        assert_eq!(e.query("m").unwrap(), "rank\tm\np\t吗\ns\t吗\t10\n");
+        e.scores.get_mut("吗").unwrap().draft = "0".into();
+        assert_eq!(e.query("m").unwrap(), "rank\tm\np\t吗\n");
+        assert_eq!(e.changes().unwrap(), [("吗", 0.0)]);
+        e.scores.get_mut("吗").unwrap().draft = "-".into();
+        assert!(e.changes().is_err());
+        assert!(e.query("m").is_err());
+        e.reset();
+        assert!(!e.changed());
+        assert_eq!(e.query("m").unwrap(), "rank\tm\ns\t吗\t10\n");
+    }
+
+    #[test]
+    fn removing_and_undoing_a_saved_pin_preserves_other_unsaved_placements() {
+        let mut e = Edits::default();
+        let saved = Placement { pinned: vec!["吗".into(), "没".into()], hidden: vec!["呒".into()] };
+        e.merge_placements(saved.clone());
+        e.toggle("吗", false);
+        e.toggle("呣", false);
+        e.toggle("梦", true);
+        e.merge_placements(Placement { pinned: vec!["没".into()], hidden: vec!["呒".into()] });
+        assert_eq!(e.placement.pinned, ["梦", "没"]);
+        assert_eq!(e.placement.hidden, ["呒", "呣"]);
+        e.merge_placements(saved.clone());
+        assert_eq!(e.placement.pinned, ["梦", "吗", "没"]);
+        assert_eq!(e.placement.hidden, ["呒", "呣"]);
+        e.reset();
+        assert_eq!(e.placement, saved);
+    }
+
+    #[test]
+    fn ice_import_skips_placement_drafts_but_keeps_score_only_inputs_available() {
+        use crate::ice::{Group, Rule, Source};
+        let mut preview = Preview::default();
+        preview.drafts.entry("m".into()).or_default().toggle("吗", true);
+        preview.drafts.entry("w".into()).or_default().toggle("我", false);
+        let e = preview.drafts.entry("n".into()).or_default();
+        e.scores.insert("你".into(), Score { saved: 0.0, draft: "+3".into() });
+        let rules = [("m", "嘛"), ("w", "我"), ("n", "你")].into_iter().map(|(code, word)| Rule {
+            code: code.into(), words: vec![word.into()], group: Group::Single,
+        }).collect();
+        let source = Source { path: PathBuf::new(), rules, skipped: 0 };
+        let import = ice_import::Import::new(source, &HashMap::new(), &preview);
+        let selected = import.selected();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].code, "n");
+        assert_eq!(preview.drafts["n"].changes().unwrap(), [("你", 3.0)]);
+    }
+
+    #[test]
+    fn typing_again_drops_late_replies_and_keeps_edits_separate() {
+        let (tx, rx) = mpsc::channel();
+        let mut p = Preview { code: "m".into(), query: Query::Waiting(rx), ..Default::default() };
+        let mut rules = saved();
+        let e = p.drafts.entry("m".into()).or_default();
+        e.open("m", &rules);
+        e.toggle("呒", false);
+        e.scores.get_mut("吗").unwrap().draft = "-2".into();
+        p.refresh();
+        assert!(tx.send(None).is_err());
+        let other = p.drafts.entry("ma".into()).or_default();
+        other.open("ma", &rules);
+        assert_eq!(other.query("ma").unwrap(), "rank\tma\ns\t吗\t2.5\n");
+        let e = p.drafts.get_mut("m").unwrap();
+        e.open("m", &rules);
+        assert_eq!(e.query("m").unwrap(), "rank\tm\nh\t呒\ns\t吗\t-2\n");
+        rules.scores[0].2 = 5.0;
+        e.open("m", &rules);
+        assert_eq!(e.query("m").unwrap(), "rank\tm\nh\t呒\ns\t吗\t5\n");
+        assert!(p.cancel());
+        assert!(!p.drafts["m"].changed());
+    }
+
+    #[test]
+    fn rejected_responses_cannot_replace_a_good_table() {
+        let mut r = Results::default();
+        for text in ["", "disabled\n", "rank\t0\n", "weights\t1\nkk\t-1\n", "rank\t1\nkk\tNaN\t1\n", "rank\t2\nA\t\t1\nB\t\t1\n", "rank\t2\nA\t\t1\nA\t\t0\n"] {
+            assert!(r.update(text).is_err());
+            assert!(r.rows.is_empty());
+        }
+        r.update("rank\t1\nkk\t-1\t1\n").unwrap();
+        assert!(r.update("rank\t2\nother\t\t1\nbad\n").is_err());
+        assert_eq!(r.rows[0].word, "kk");
+        assert_eq!(r.order, [0]);
     }
 }

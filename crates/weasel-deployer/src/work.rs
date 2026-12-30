@@ -112,9 +112,9 @@ fn run(ctx: &Context, todo: &Receiver<Job>, status: &Shared) {
     let mut next = None;
     while let Some(job) = next.take().or_else(|| todo.recv().ok()) {
         match job {
-            Job::Candidates(letters, reply) => {
+            Job::Candidates(query, reply) => {
                 let mut client = Client::with_pipe_name(&ctx.pipe);
-                let result = if client.connect(None) { client.call(&format!("weights\t{letters}")) } else { None };
+                let result = if client.connect(None) { client.call(&query) } else { None };
                 let _ = reply.send(result);
             }
             Job::Apply(mut effect) => {

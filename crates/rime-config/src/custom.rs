@@ -170,6 +170,25 @@ impl CustomSettings {
         true
     }
 
+    /// Save editor metadata in the same transaction as the patch, without
+    /// including it in the compiled schema. A null item removes the entry.
+    pub fn set_customization(&mut self, key: &str, item: Item) -> bool {
+        if !self.custom_config.is_map("customization") {
+            return false;
+        }
+        let mut fields = self.custom_config.get_map("customization").unwrap_or_default();
+        if item.is_null() {
+            fields.remove(key);
+        } else {
+            fields.set(key, item);
+        }
+        if !self.custom_config.set_item("customization", fields.into()) {
+            return false;
+        }
+        self.modified = true;
+        true
+    }
+
     /// True until the `*.custom.yaml` was once written by a settings tool.
     pub fn is_first_run(&self) -> bool {
         Config::load(&self.custom_config_path()).map_or(true, |c| c.get_map("customization").is_none())
