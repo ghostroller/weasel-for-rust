@@ -34,8 +34,25 @@ $cli = (Resolve-Path '.\target\release\WeaselRsDeployer.exe').Path
 | `add hide m 呒` | 隐藏该词 |
 | `update hide m 呒 --word 呣` | 把隐藏对象改为“呣” |
 | `remove pin m 吗` | 取消置顶。将 `pin` 换成 `weight` 或 `hide` 可移除分数或恢复显示 |
+| `import [文件] [--group single\|full\|short\|all]` | 导入雾凇置顶规则，默认只选单字母 |
+| `undo-import` | 撤销最近一次成功导入中仍未改动的置顶规则 |
 
 输入码为 1 至 40 个小写英文字母。候选文字区分大小写。分数必须是有限非零数，清除时用 `remove weight`。置顶位置从 1 开始且不能留空位。三类规则都支持在 `update` 的可选数值之后用 `--word` 修改目标词。不能同时置顶和隐藏同一个词。导入雾凇后，手动修改过置顶或隐藏的输入码将从该批次的撤销范围中移除。
+
+## 从雾凇方案文件导入
+
+显式指定包含 `pin_cand_filter` 列表的 YAML 文件。只读规则数据，不执行 Lua。省略文件时，按与设置页相同的顺序查找已部署的雾凇方案和源方案。显式文件读取失败时会返回错误。
+
+```powershell
+$schema = Join-Path $env:APPDATA 'Rime\build\rime_ice.schema.yaml'
+& $cli /rules import $schema --group single --dry-run
+& $cli /rules import $schema --group single
+& $cli /rules undo-import --dry-run
+```
+
+`single` 选择单字母，`full` 选择全拼，`short` 选择简拼（包括从多音节拼写派生的简码），`all` 选择全部。已有置顶或隐藏的输入码整条保留，原有分数继续生效。导入结果的 `rules` 是本批受影响的输入码及修改后的规则，`count` 是这些输入码的数量，`preserved` 列出组内已有个人规则的输入码，`skipped` 为源列表中重复或无效的条目数。
+
+成功新增时整批只保存和部署一次。重复导入没有新增项时不会写文件，也不会替换上一次的撤销记录。CLI 和设置页共享最近一次导入记录。运行 `/rules undo-import` 可以撤销该批次中仍未改动的置顶，保留已有的分数和后来手动编辑过的置顶、隐藏规则。
 
 ## Agent 如何处理结果
 

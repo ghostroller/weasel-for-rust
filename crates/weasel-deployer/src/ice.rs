@@ -73,15 +73,31 @@ fn read_dir(dir: &Path, sandbox: Option<&Path>) -> Result<Source, ReadError> {
         {
             return Err(ReadError::Invalid);
         }
-        let file = File::open(resolved).map_err(|_| ReadError::Invalid)?;
-        let mut text = String::new();
-        file.take(MAX_BYTES + 1).read_to_string(&mut text).map_err(|_| ReadError::Invalid)?;
-        if text.len() as u64 > MAX_BYTES {
-            return Err(ReadError::Invalid);
-        }
-        return parse(path, &text);
+        return read_file(path, &resolved);
     }
     Err(ReadError::Missing)
+}
+
+/// Explicit CLI input. Never fall back to another schema on a bad path.
+pub(crate) fn load_file(path: &Path) -> Result<Source, ReadError> {
+    read_file(path.to_path_buf(), path)
+}
+
+fn read_file(path: PathBuf, resolved: &Path) -> Result<Source, ReadError> {
+    let file = File::open(resolved).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => ReadError::Missing,
+        _ => ReadError::Invalid,
+    })?;
+    let info = file.metadata().map_err(|_| ReadError::Invalid)?;
+    if !info.is_file() || info.len() > MAX_BYTES {
+        return Err(ReadError::Invalid);
+    }
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1).read_to_string(&mut text).map_err(|_| ReadError::Invalid)?;
+    if text.len() > MAX_BYTES as usize {
+        return Err(ReadError::Invalid);
+    }
+    parse(path, &text)
 }
 
 fn parse(path: PathBuf, text: &str) -> Result<Source, ReadError> {

@@ -53,6 +53,16 @@ impl Cli {
         Self { levers: FakeLevers::new(ctx.dirs.user.clone()), ctx }
     }
 
+    // Ice discovery checks a sibling named Rime. Keep both directories inside
+    // this test's own temporary root, even for missing-source cases.
+    fn nested(&self) -> Self {
+        let mut ctx = self.ctx.clone();
+        ctx.dirs.user = self.ctx.dirs.user.join("user");
+        ctx.dirs.staging = ctx.dirs.user.join("build");
+        fs::create_dir(&ctx.dirs.user).unwrap();
+        Self { levers: FakeLevers::new(ctx.dirs.user.clone()), ctx }
+    }
+
     fn run(&mut self, args: &[&str], exit: i32) -> Value {
         let argv: Vec<_> = std::iter::once("/rules").chain(args.iter().copied()).map(str::to_owned).collect();
         assert_eq!(program::way(&argv), Way::Work { console: true });
@@ -79,13 +89,26 @@ impl Cli {
         reply
     }
 
-    fn ok(&mut self, args: &[&str], changed: bool) -> Value {
-        let mut reply = self.run(args, 0);
+    fn success(&mut self, args: &[&str], changed: bool) -> Value {
+        let reply = self.run(args, 0);
         let dry = args.contains(&"--dry-run");
         assert_eq!(reply["dry_run"], dry, "{reply}");
         assert_eq!(reply["changed"], changed, "{reply}");
         assert_eq!(reply["saved"], changed && !dry, "{reply}");
         assert!(reply["rules"].is_array(), "{reply}");
+        reply
+    }
+
+    fn ok(&mut self, args: &[&str], changed: bool) -> Value {
+        self.success(args, changed)["rules"].take()
+    }
+
+    fn batch(&mut self, args: &[&str], codes: &[&str]) -> Value {
+        let mut reply = self.success(args, !codes.is_empty());
+        assert_eq!(reply["count"], codes.len(), "{reply}");
+        let rows = reply["rules"].as_array_mut().unwrap();
+        rows.sort_by(|a, b| a["code"].as_str().cmp(&b["code"].as_str()));
+        assert_eq!(rows.iter().map(|r| r["code"].as_str().unwrap()).collect::<Vec<_>>(), codes, "{args:?}");
         reply["rules"].take()
     }
 }
@@ -287,4 +310,102 @@ fn failed_save_and_failed_deployment_are_distinct() {
     assert_eq!(deploy_error["saved"], true);
     assert_eq!(deploy_error["error"]["code"], "deploy_failed");
     assert_eq!(cli.ok(&["get", "m"], false)[0]["pinned"], json!(["吗"]));
+}
+
+#[test]
+fn automatic_import_skips_claimed_codes_and_undo_respects_subsequent_edits() {
+    let root = Cli::new("auto-import");
+    let mut cli = root.nested();
+    assert_eq!(cli.run(&["import"], 1)["saved"], false);
+    let ice = root.ctx.dirs.user.join("Rime");
+    fs::create_dir_all(ice.join("build")).unwrap();
+    fs::write(ice.join("rime_ice.schema.yaml"), "pin_cand_filter: ['x\t想']").unwrap();
+    let source = ice.join("build/rime_ice.schema.yaml");
+    let yaml = "pin_cand_filter: ['m\t吗 嘛', 'w\t万', 'n\t哪', 'z\t在 再', 'ma\t妈', 'wsm\t为什么']";
+    fs::write(&source, yaml).unwrap();
+    let patch = cli.ctx.dirs.user.join(PATCH);
+    let before = "\
+patch:
+  translator/choice/candidate_weights: {m: {吗: 2.5}}
+  translator/choice/candidate_pins: {w: [我]}
+  translator/choice/candidate_hidden: {n: [那]}
+";
+    fs::write(&patch, before).unwrap();
+    let trial = cli.batch(&["import", "--dry-run"], &["m", "z"]);
+    assert_eq!(trial[0], json!({"code":"m", "scores":[{"word":"吗","score":2.5}], "pinned":["吗","嘛"], "hidden":[]}));
+    assert_eq!(trial[1]["pinned"], json!(["在", "再"]));
+    assert_eq!(fs::read_to_string(&patch).unwrap(), before);
+    assert_eq!(cli.batch(&["import"], &["m", "z"]), trial);
+    assert_eq!(cli.ok(&["get", "m"], false)[0], trial[0]);
+    assert_eq!(cli.ok(&["get", "w"], false)[0]["pinned"], json!(["我"]));
+    assert_eq!(cli.ok(&["get", "n"], false), json!([{"code":"n","scores":[],"pinned":[],"hidden":["那"]}]));
+    let saved = fs::read(&patch).unwrap();
+    cli.batch(&["import"], &[]);
+    assert_eq!(fs::read(&patch).unwrap(), saved);
+
+    // Restoring the imported order by hand still makes z a manual rule.
+    cli.ok(&["update", "pin", "z", "再", "1"], true);
+    cli.ok(&["update", "pin", "z", "再", "2"], true);
+    let edited = fs::read(&patch).unwrap();
+    let undo = cli.batch(&["undo-import", "--dry-run"], &["m"]);
+    assert_eq!(undo[0], json!({"code":"m","scores":[{"word":"吗","score":2.5}],"pinned":[],"hidden":[]}));
+    assert_eq!(fs::read(&patch).unwrap(), edited);
+    assert_eq!(cli.batch(&["undo-import"], &["m"]), undo);
+    assert_eq!(cli.ok(&["get", "m"], false), undo);
+    assert_eq!(cli.ok(&["get", "z"], false)[0], trial[1]);
+    cli.batch(&["undo-import"], &[]);
+    assert_eq!(fs::read_to_string(source).unwrap(), yaml);
+}
+
+#[test]
+fn import_groups_include_derived_codes_and_only_the_last_batch_can_be_undone() {
+    let root = Cli::new("import-groups");
+    let mut cli = root.nested();
+    let path = root.ctx.dirs.user.join("雾凇 置顶.schema.yaml");
+    let file = path.to_str().unwrap();
+    fs::write(file, "pin_cand_filter: ['m\t吗 嘛', 'ma\t妈', 'bu hao chi\t不好吃', 'wsm\t为什么']").unwrap();
+    for (group, codes) in [
+        ("single", &["m"][..]),
+        ("full", &["buhaochi", "ma"]),
+        ("short", &["buhaoc", "buhaoch", "wsm"]),
+        ("all", &["buhaoc", "buhaoch", "buhaochi", "m", "ma", "wsm"]),
+    ] {
+        cli.batch(&["import", file, "--group", group, "--dry-run"], codes);
+    }
+    assert_eq!(fs::read_dir(&cli.ctx.dirs.user).unwrap().count(), 0);
+    let first = cli.batch(&["import", file], &["m"]);
+    let codes = ["buhaoc", "buhaoch", "buhaochi", "ma", "wsm"];
+    let imported = cli.batch(&["import", file, "--group", "all"], &codes);
+    assert_eq!(imported[1]["pinned"], json!(["不好吃"]));
+    cli.batch(&["import", file, "--group", "all"], &[]);
+    fs::remove_file(file).unwrap();
+    let undone = cli.batch(&["undo-import"], &codes);
+    assert!(undone.as_array().unwrap().iter().all(|r| r["pinned"] == json!([])));
+    cli.batch(&["undo-import"], &[]);
+    assert_eq!(cli.ok(&["list"], false), first);
+}
+
+#[test]
+fn bad_import_arguments_and_bad_sources_have_distinct_exit_codes() {
+    let root = Cli::new("import-errors");
+    let mut cli = root.nested();
+    let path = root.ctx.dirs.user.join("missing.schema.yaml");
+    let file = path.to_str().unwrap();
+    for args in [
+        &["import", "--group"][..],
+        &["import", file, "--group", "unknown"],
+        &["import", file, file],
+        &["undo-import", file],
+        &["undo-import", "--group", "single"],
+    ] {
+        assert_eq!(cli.run(args, 2)["saved"], false);
+    }
+    assert_eq!(cli.run(&["import", file], 1)["saved"], false);
+    for invalid in ["pin_cand_filter: [", "pin_cand_filter: []", "schema: {name: other}"] {
+        fs::write(file, invalid).unwrap();
+        assert_eq!(cli.run(&["import", file, "--dry-run"], 1)["saved"], false);
+        assert_eq!(cli.run(&["import", file], 1)["saved"], false);
+        assert_eq!(fs::read_to_string(file).unwrap(), invalid);
+    }
+    assert_eq!(fs::read_dir(&cli.ctx.dirs.user).unwrap().count(), 0);
 }

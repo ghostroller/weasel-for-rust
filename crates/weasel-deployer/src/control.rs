@@ -416,7 +416,7 @@ impl Control {
 
     /// Keep the exact imported lists in the customization metadata, outside
     /// the schema. Never undo a code the user subsequently edited by hand.
-    fn last_pin_import(&self) -> Map {
+    pub(crate) fn last_pin_import(&self) -> Map {
         let custom = self.files[SMART_SCHEMA].custom_config();
         let last = custom.get_item("customization").get(LAST_PIN_IMPORT);
         let patch = custom.get_item("patch");
@@ -437,21 +437,20 @@ impl Control {
         self.last_pin_import().len()
     }
 
-    /// Import only unclaimed codes. One file replacement and one deployment
-    /// for the whole selection, including its undo information.
-    pub fn import_pins(&mut self, selected: &[crate::ice::Rule]) -> Result<usize, WeightError> {
+    /// Preview and save use the same conflict checks, including empty
+    /// hand-written lists that don't appear in the editor.
+    pub(crate) fn plan_pin_import(&self, selected: &[crate::ice::Rule]) -> Result<Map, WeightError> {
         use WeightError::Invalid;
         let patch = self.files[SMART_SCHEMA].custom_config().get_item("patch");
         let pins = patch.get(weights::PINS);
         let hidden = patch.get(weights::HIDDEN);
-        if !hidden.is_null() && !hidden.is_map() {
+        if (!hidden.is_null() && !hidden.is_map()) || (!pins.is_null() && !pins.is_map()) {
             return Err(Invalid);
         }
-        let mut pins = if pins.is_null() { Map::new() } else { pins.as_map().ok_or(Invalid)?.clone() };
         let mut imported = Map::new();
         for rule in selected {
             let code = &rule.code;
-            if pins.get(code).is_some() || hidden.as_map().is_some_and(|m| m.get(code).is_some()) {
+            if imported.has_key(code) || [&pins, &hidden].iter().any(|v| v.as_map().is_some_and(|m| m.get(code).is_some())) {
                 continue;
             }
             let placement = weights::Placement { pinned: rule.words.clone(), hidden: Vec::new() };
@@ -459,11 +458,22 @@ impl Control {
                 return Err(Invalid);
             }
             let words = Item::from(rule.words.iter().map(Item::from).collect::<Vec<_>>());
-            pins.set(code, words.clone());
             imported.set(code, words);
         }
+        Ok(imported)
+    }
+
+    /// Import only unclaimed codes. One file replacement and one deployment
+    /// for the whole selection, including its undo information.
+    pub fn import_pins(&mut self, selected: &[crate::ice::Rule]) -> Result<usize, WeightError> {
+        let imported = self.plan_pin_import(selected)?;
         let count = imported.len();
         if count != 0 {
+            let patch = self.files[SMART_SCHEMA].custom_config().get_item("patch");
+            let mut pins = patch.get(weights::PINS).as_map().cloned().unwrap_or_default();
+            for (code, words) in &imported {
+                pins.set(code, words.clone());
+            }
             self.save_ranking(&[(weights::PINS, pins.into())], Some(imported))?;
         }
         Ok(count)

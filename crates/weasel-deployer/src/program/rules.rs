@@ -5,6 +5,7 @@ use super::{Maintenance, NamedMutex, USAGE_ERROR, is};
 use crate::context::Context;
 use crate::control::{Control, WeightError};
 use crate::levers::Levers;
+use crate::ice::{self, Group, ReadError};
 use crate::{engine, work};
 use rime_config::candidate_weights::{Placement, parse_score, rank_query, valid_code, valid_text};
 use serde_json::{Value, json};
@@ -17,6 +18,8 @@ const USAGE: &[&str] = &[
     "/rules add <weight|pin|hide> <code> <word> [value] [--dry-run]",
     "/rules update <weight|pin|hide> <code> <word> [value] [--word <new-word>] [--dry-run]",
     "/rules remove <weight|pin|hide> <code> <word> [--dry-run]",
+    "/rules import [file] [--group single|full|short|all] [--dry-run]",
+    "/rules undo-import [--dry-run]",
 ];
 
 pub fn arguments(args: &[String]) -> Option<&[String]> {
@@ -180,25 +183,105 @@ fn parse(args: &[String]) -> Result<Edit<'_>> {
     Ok(Edit { action, kind, code, word, value, rename })
 }
 
-fn execute(ctx: &Context, levers: Option<&mut dyn Levers>, args: &[String], dry: bool) -> Result<Value> {
-    let success = |rows: Vec<Value>, changed: bool| {
-        let saved = changed && !dry;
-        json!({"ok":true,"rules":rows,"changed":changed,"dry_run":dry,"saved":saved,"deployed":saved})
+fn success(rows: Vec<Value>, changed: bool, dry: bool) -> Value {
+    let saved = changed && !dry;
+    json!({"ok":true,"rules":rows,"changed":changed,"dry_run":dry,"saved":saved,"deployed":saved})
+}
+
+fn check_size(code: &str, rules: &Rules) -> Result<()> {
+    let scores: Vec<_> = rules.scores.iter().map(|(w, s)| (w.clone(), *s)).collect();
+    if rank_query(code, &scores, &rules.placement).is_none() {
+        return Err(Error { code: "too_large", message: "These rules would exceed the settings preview size limit." });
+    }
+    Ok(())
+}
+
+fn import(ctx: &Context, levers: Option<&mut dyn Levers>, args: &[String], dry: bool) -> Result<Value> {
+    let (file, group) = match args {
+        [file @ .., flag, value] if flag == "--group" => (file, value.as_str()),
+        _ => (args, "single"),
     };
+    let filter = match group {
+        "single" => Some(Group::Single),
+        "full" => Some(Group::Full),
+        "short" => Some(Group::Short),
+        "all" => None,
+        _ => return Err(SYNTAX),
+    };
+    let source = match file {
+        [] => ice::load(ctx),
+        [path] if !path.is_empty() && !path.starts_with("--") => ice::load_file(path.as_ref()),
+        _ => return Err(SYNTAX),
+    }.map_err(|err| match err {
+        ReadError::Missing => Error { code: "source_missing", message: "Rime Ice schema file not found." },
+        ReadError::Invalid => Error { code: "source_invalid", message: "Cannot read a valid Rime Ice schema from this file." },
+        ReadError::Empty => Error { code: "source_empty", message: "No supported pin_cand_filter rules found." },
+    })?;
+    let selected: Vec<_> = source.rules.into_iter().filter(|r| filter.is_none_or(|g| r.group == g)).collect();
+    let mut control = Control::open(ctx);
+    let mut existing = Rules::read(&control)?;
+    let additions = control.plan_pin_import(&selected).map_err(|_| INVALID)?;
+    let mut preserved = Vec::new();
+    let mut rows = Vec::new();
+    for rule in &selected {
+        if !additions.has_key(&rule.code) {
+            preserved.push(&rule.code);
+            continue;
+        }
+        let mut after = existing.remove(&rule.code).unwrap_or_default();
+        after.placement.pinned.clone_from(&rule.words);
+        check_size(&rule.code, &after)?;
+        rows.push(after.json(&rule.code));
+    }
+    let count = rows.len();
+    if !dry && count > 0 {
+        save_and_deploy(ctx, levers, || control.import_pins(&selected).map(|_| ()))?;
+    }
+    let mut result = success(rows, count > 0, dry);
+    result["count"] = json!(count);
+    result["group"] = json!(group);
+    result["source"] = json!(source.path);
+    result["preserved"] = json!(preserved);
+    result["skipped"] = json!(source.skipped);
+    Ok(result)
+}
+
+fn undo_import(ctx: &Context, levers: Option<&mut dyn Levers>, dry: bool) -> Result<Value> {
+    let mut control = Control::open(ctx);
+    let mut existing = Rules::read(&control)?;
+    let mut rows = Vec::new();
+    for code in control.last_pin_import().keys() {
+        let mut after = existing.remove(code).ok_or(INVALID)?;
+        after.placement.pinned.clear();
+        rows.push(after.json(code));
+    }
+    let count = rows.len();
+    if !dry && count > 0 {
+        save_and_deploy(ctx, levers, || control.undo_pin_import().map(|_| ()))?;
+    }
+    let mut result = success(rows, count > 0, dry);
+    result["count"] = json!(count);
+    Ok(result)
+}
+
+fn execute(ctx: &Context, levers: Option<&mut dyn Levers>, args: &[String], dry: bool) -> Result<Value> {
     match args {
         [] if !dry => return Ok(json!({"ok":true,"usage":USAGE,
             "value":"weight: finite nonzero score; pin: 1-based position (default first); hide: no value",
             "update":"Provide a new value or --word to rename. Other rules are preserved.",
+            "import":"Read pin_cand_filter from a Rime Ice schema YAML or detect it locally. Defaults to single letters. Existing pins and hidden words take precedence. Undo only affects the last batch's unedited codes.",
             "exit_codes":{"0":"success","1":"operation failed","2":"invalid arguments"}})),
         [a] if !dry && is(a, "list") => {
             let all = Rules::read(&Control::open(ctx))?;
-            return Ok(success(all.iter().map(|(k, r)| r.json(k)).collect(), false));
+            return Ok(success(all.iter().map(|(k, r)| r.json(k)).collect(), false, dry));
         }
         [a, code] if !dry && is(a, "get") => {
             code_ok(code)?;
             let rule = Rules::read(&Control::open(ctx))?.remove(code).unwrap_or_default();
-            return Ok(success(vec![rule.json(code)], false));
+            return Ok(success(vec![rule.json(code)], false, dry));
         }
+        [a, tail @ ..] if is(a, "import") => return import(ctx, levers, tail, dry),
+        [a] if is(a, "undo-import") => return undo_import(ctx, levers, dry),
         _ => {}
     }
     let edit = parse(args)?;
@@ -210,16 +293,36 @@ fn execute(ctx: &Context, levers: Option<&mut dyn Levers>, args: &[String], dry:
     // Keep the result editable in the settings preview. Removals remain
     // possible even for an already oversized hand-written configuration.
     if changed && edit.action != Action::Remove {
-        let scores: Vec<_> = new.scores.iter().map(|(w, s)| (w.clone(), *s)).collect();
-        if rank_query(edit.code, &scores, &new.placement).is_none() {
-            return Err(Error { code: "too_large", message: "These rules would exceed the settings preview size limit." });
-        }
+        check_size(edit.code, &new)?;
     }
-    let result = success(vec![new.json(edit.code)], changed);
+    let result = success(vec![new.json(edit.code)], changed, dry);
     if dry || !changed {
         return Ok(result);
     }
 
+    save_and_deploy(ctx, levers, || {
+        if edit.kind != Kind::Weight {
+            return control.set_ranking(edit.code, &[], &new.placement);
+        }
+        let mut scores = Vec::new();
+        for word in old.scores.keys().filter(|w| !new.scores.contains_key(*w)) {
+            scores.push((word.as_str(), 0.0));
+        }
+        for (word, score) in &new.scores {
+            if old.scores.get(word) != Some(score) {
+                scores.push((word.as_str(), *score));
+            }
+        }
+        control.set_weights(edit.code, &scores)
+    })?;
+    Ok(result)
+}
+
+fn save_and_deploy(
+    ctx: &Context,
+    levers: Option<&mut dyn Levers>,
+    save: impl FnOnce() -> std::result::Result<(), WeightError>,
+) -> Result<()> {
     // The editor may have unsaved changes. Reserve its own mutex through
     // the file replacement; no WM_COPYDATA reload can discard a draft.
     let _exclusive = NamedMutex::create(&ctx.exclusive_mutex).ok_or(BUSY)?;
@@ -233,21 +336,7 @@ fn execute(ctx: &Context, levers: Option<&mut dyn Levers>, args: &[String], dry:
     }
     std::fs::create_dir_all(&ctx.dirs.user).map_err(|_| SAVE)?;
     let maintenance = Maintenance::begin(ctx).ok_or(BUSY)?;
-    let mut scores = Vec::new();
-    for word in old.scores.keys().filter(|w| !new.scores.contains_key(*w)) {
-        scores.push((word.as_str(), 0.0));
-    }
-    for (word, score) in &new.scores {
-        if old.scores.get(word) != Some(score) {
-            scores.push((word.as_str(), *score));
-        }
-    }
-    let saved = if edit.kind == Kind::Weight {
-        control.set_weights(edit.code, &scores)
-    } else {
-        control.set_ranking(edit.code, &[], &new.placement)
-    };
-    saved.map_err(|e| if e == WeightError::Save { SAVE } else { INVALID })?;
+    save().map_err(|e| if e == WeightError::Save { SAVE } else { INVALID })?;
     drop(window);
     let mut real;
     let levers = match levers {
@@ -260,7 +349,7 @@ fn execute(ctx: &Context, levers: Option<&mut dyn Levers>, args: &[String], dry:
     if !work::deploy_engine(ctx, levers, maintenance) {
         return Err(DEPLOY);
     }
-    Ok(result)
+    Ok(())
 }
 
 /// One UTF-8 JSON object on stdout, including on failure.
