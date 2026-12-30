@@ -110,6 +110,9 @@ pub struct App {
     scroll: f32,
     offscreen: Offscreen,
     previews: HashMap<String, Rc<Picture>>,
+    /// Folding the demonstration does not change the user's paging preference.
+    preview_folded: bool,
+    last_scheme: Option<String>,
     fonts: Option<Vec<(String, String)>>,
     pub stats: Option<Stats>,
     client: Client,
@@ -142,6 +145,8 @@ impl App {
             scroll: 0.0,
             offscreen: Offscreen::new(),
             previews: HashMap::new(),
+            preview_folded: false,
+            last_scheme: None,
             fonts: None,
             stats: None,
             client: Client::with_pipe_name(&ctx.pipe),
@@ -177,7 +182,9 @@ impl App {
     }
     pub(crate) fn accent(&self) -> Color {
         let style = self.control.style(self.dark_window(), &[]);
-        from_style(style.hilited_candidate_back_color)
+        // Neutral selection backgrounds often use a separate colored marker.
+        let mark = from_style(style.hilited_mark_color);
+        if mark.0 >> 24 == 255 { mark } else { from_style(style.hilited_candidate_back_color) }
     }
     /// Changes a setting for the user: at once here, a moment later everywhere.
     pub(crate) fn change(&mut self, name: &str, value: &str) {
@@ -203,7 +210,7 @@ impl App {
     pub(crate) fn preview(&mut self, name: &str, other: &[(&str, &str)], shown: &Shown, dpi: f32) -> Rc<Picture> {
         let c = &self.control;
         let mut key = format!("{name}|{dpi:.0}|{}|{other:?}", self.dark());
-        for s in ["look.layout", "look.theme", "look.color", "look.size", "look.font", "look.inline"] {
+        for s in ["look.layout", "look.ltr", "look.expand", "look.expanded_horizontal", "look.count", "look.theme", "look.color", "look.size", "look.font", "look.inline"] {
             key.push('|');
             key.push_str(&c.get(s).unwrap_or_default());
         }
@@ -218,6 +225,16 @@ impl App {
         let mut style = c.style(dark, other);
         // beside the stage the letters are always shown, so that there is something to see
         style.inline_preedit &= name.starts_with("stage");
+        if style.inline_preedit {
+            style.client_caps |= weasel_ipc::INLINE_PREEDIT_CAPABLE;
+        }
+        if let Some(grid) = shown.cinfo.grid {
+            if style.layout_type == weasel_ipc::LayoutType::VerticalText && !c.is_on("look.expanded_horizontal") {
+                style.client_caps |= weasel_ipc::ALIGNED_VERTICAL_GRID;
+            } else if grid.expanded {
+                style.layout_type = weasel_ipc::LayoutType::Horizontal;
+            }
+        }
         let p = Rc::new(self.draw_window(&style, shown, dpi));
         if self.previews.len() > 120 {
             self.previews.clear();
@@ -342,7 +359,7 @@ impl Scene for App {
         let accent = self.accent();
         // a scheme may have a color that cannot be read on this background
         let far = (accent.light() - base.card.light()).abs();
-        let accent = if far > 0.25 { accent } else { base.accent };
+        let accent = if far > 0.25 && accent.0 >> 24 == 255 && accent.light() < 0.72 { accent } else { base.accent };
         Theme { accent, soft: base.card.mix(accent, if base.dark { 0.24 } else { 0.1 }), ..base }
     }
     fn size(&self) -> (f32, f32) {
@@ -404,6 +421,8 @@ impl Scene for App {
             // somebody else has changed a setting
             None => {
                 self.control = Control::open(&self.ctx);
+                self.previews.clear();
+                self.last_scheme = None;
                 self.weights.reload(&self.control);
                 self.mind = Default::default();
             }
@@ -447,7 +466,7 @@ pub(crate) fn shown(letters: &str, words: &[&str], lifted: bool) -> Shown {
     let range = TextRange { start: 0, end: n, cursor: n };
     c.preedit.attributes = vec![TextAttribute { range, ty: TextAttributeType::Highlighted }];
     c.cinfo.candies = words.iter().map(|t| Text::new(w(t))).collect();
-    c.cinfo.labels = (1..=words.len()).map(|i| Text::new(w(&i.to_string()))).collect();
+    c.cinfo.labels = (1..=words.len()).map(|i| Text::new(w(&(i % 10).to_string()))).collect();
     c.cinfo.comments = (0..words.len()).map(|i| Text::new(w(if i == 0 && lifted { "✦" } else { "" }))).collect();
     c.cinfo.is_last_page = true;
     c

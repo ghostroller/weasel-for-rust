@@ -9,7 +9,7 @@
 use crate::context::Context;
 use rime_config::{Config, ConfigError, CustomSettings, Item, Map, candidate_weights as weights};
 use std::collections::{BTreeMap, BTreeSet};
-use weasel_ipc::UIStyle;
+use weasel_ipc::{LayoutType, UIStyle};
 use weasel_style::load_ui_style;
 
 /// What has to be done after a setting was changed.
@@ -56,11 +56,14 @@ pub const KEYS: &[&str] = &["shift_l", "shift_r", "caps", "ctrl_l", "ctrl_r"];
 
 pub static SETTINGS: &[Setting] = &[
     Setting { name: "look.layout", kind: Kind::One(&["vertical", "horizontal", "upright"]), effect: Effect::Look, about: "candidates below each other, side by side, or written from top to bottom" },
+    Setting { name: "look.ltr", kind: Kind::Switch, effect: Effect::Look, about: "upright candidates run from left to right" },
+    Setting { name: "look.expand", kind: Kind::Switch, effect: Effect::Look, about: "expand the candidate window on page down" },
+    Setting { name: "look.expanded_horizontal", kind: Kind::Switch, effect: Effect::Look, about: "switch upright text to horizontal rows when expanded" },
     Setting { name: "look.theme", kind: Kind::One(&["auto", "light", "dark"]), effect: Effect::Look, about: "light, dark, or as Windows is" },
     Setting { name: "look.color", kind: Kind::Text, effect: Effect::Look, about: "blue teal green amber red pink violet ink, or the name of a scheme in weasel.yaml" },
     Setting { name: "look.size", kind: Kind::Number(9, 28), effect: Effect::Look, about: "size of the characters in points" },
     Setting { name: "look.font", kind: Kind::Text, effect: Effect::Look, about: "font of the candidates" },
-    Setting { name: "look.count", kind: Kind::Number(3, 9), effect: Effect::Engine, about: "candidates on a page" },
+    Setting { name: "look.count", kind: Kind::Number(3, 10), effect: Effect::Engine, about: "candidates on a page" },
     Setting { name: "look.inline", kind: Kind::Switch, effect: Effect::Look, about: "the letters stand in the document instead of the window" },
     Setting { name: "look.tray", kind: Kind::Switch, effect: Effect::Look, about: "an icon beside the clock as well" },
     Setting { name: "type.schemas", kind: Kind::Names, effect: Effect::Engine, about: "schemas in use, the usual one first" },
@@ -81,6 +84,8 @@ const FALLBACK: &str = ", Segoe UI Emoji";
 
 pub struct Control {
     ctx: Context,
+    /// A user-supplied weasel.yaml can replace the whole palette.
+    bundled: Config,
     files: BTreeMap<&'static str, CustomSettings>,
     /// The compiled files with the changes that have not been built yet.
     now: BTreeMap<&'static str, Config>,
@@ -96,6 +101,16 @@ impl Control {
             let mut file = CustomSettings::new(&ctx.dirs, &ctx.info, id, "WeaselRs::Settings");
             file.load();
             let mut config = file.config().clone();
+            if id == "weasel" && ctx.dirs.user.join("weasel.yaml").is_file() {
+                // Resolve the user's own scheme definitions and patches even before
+                // the first deployment. Leave the last good build intact on errors.
+                let current = rime_config::compile_config(&ctx.dirs, id, true);
+                if current.linked {
+                    now.insert(id, current.config);
+                    files.insert(id, file);
+                    continue;
+                }
+            }
             // what was changed by hand since the last time files were built counts as well
             for (key, value) in file.custom_config().get_map("patch").unwrap_or_default().iter() {
                 if !key.ends_with("/+") && !key.ends_with("/=") {
@@ -105,7 +120,14 @@ impl Control {
             files.insert(id, file);
             now.insert(id, config);
         }
-        Control { ctx: ctx.clone(), files, now, waiting: None }
+        let bundled = if COLORS.iter().any(|color| [false, true].into_iter().any(|dark| {
+            !has_preset(&now["weasel"], &format!("preset_color_schemes/{}", ours(color, dark)))
+        })) {
+            Config::open(&ctx.dirs.shared.join("weasel.yaml"))
+        } else {
+            Config::new()
+        };
+        Control { ctx: ctx.clone(), files, now, bundled, waiting: None }
     }
     fn text(&self, file: &str, key: &str) -> Option<String> {
         self.now.get(file)?.get_string(key)
@@ -135,17 +157,23 @@ impl Control {
         const S: &str = SMART_SCHEMA;
         let yes = |b: bool| (if b { "on" } else { "off" }).to_string();
         Some(match name {
-            "look.layout" => {
-                let on = |key: &str| self.flag(W, &format!("style/{key}")).unwrap_or(false);
-                (if on("vertical_text") { "upright" } else if on("horizontal") { "horizontal" } else { "vertical" }).to_string()
-            }
+            // Use the same precedence as the server for layout/type and the older switches.
+            "look.layout" => match self.style(false, &[]).layout_type {
+                LayoutType::Vertical | LayoutType::VerticalFullscreen => "vertical".into(),
+                LayoutType::Horizontal | LayoutType::HorizontalFullscreen => "horizontal".into(),
+                LayoutType::VerticalText | LayoutType::VerticalTextFullscreen => "upright".into(),
+            },
+            "look.ltr" => yes(self.flag(W, "style/vertical_text_left_to_right").unwrap_or(false)),
+            "look.expand" => yes(self.flag(W, "style/expand_on_page").unwrap_or(false)),
+            "look.expanded_horizontal" => yes(self.flag(W, "style/expanded_horizontal").unwrap_or(true)),
             "look.theme" => {
                 let (day, night) = self.schemes();
                 (if night.is_empty() || day == night { if day.ends_with("_dark") { "dark" } else { "light" } } else { "auto" }).to_string()
             }
             "look.color" => {
                 let day = self.schemes().0;
-                COLORS.iter().find(|c| day == ours(c, false) || day == ours(c, true)).map_or(day, |c| c.to_string())
+                COLORS.iter().find(|c| day == ours(c, false) || day == ours(c, true))
+                    .map_or_else(|| scheme_key(&day), |c| c.to_string())
             }
             "look.size" => self.now[W].get_int("style/font_point").unwrap_or(13).to_string(),
             "look.font" => {
@@ -219,10 +247,26 @@ impl Control {
         let number: i32 = value.parse().unwrap_or(0);
         match name {
             "look.layout" => {
-                self.put(W, "style/horizontal", value == "horizontal");
-                self.put(W, "style/vertical_text", value == "upright");
-                self.put(W, "style/vertical_text_left_to_right", false);
+                let upright = value == "upright";
+                // Update explicit overrides only if present. Without one the legacy flags
+                // remain editable by hand, including the direction of upright columns.
+                if !self.now[W].is_null("style/layout/type") {
+                    let fullscreen = matches!(self.style(false, &[]).layout_type,
+                        LayoutType::VerticalFullscreen | LayoutType::HorizontalFullscreen | LayoutType::VerticalTextFullscreen);
+                    let layout = if upright { "vertical_text" } else { value };
+                    self.put(W, "style/layout/type", if fullscreen { format!("{layout}+fullscreen") } else { layout.into() });
+                }
+                if !self.now[W].is_null("style/text_orientation") {
+                    self.put(W, "style/text_orientation", if upright { "vertical" } else { "horizontal" });
+                }
+                if !upright {
+                    self.put(W, "style/horizontal", value == "horizontal");
+                }
+                self.put(W, "style/vertical_text", upright);
             }
+            "look.ltr" => self.put(W, "style/vertical_text_left_to_right", on),
+            "look.expand" => self.put(W, "style/expand_on_page", on),
+            "look.expanded_horizontal" => self.put(W, "style/expanded_horizontal", on),
             "look.theme" | "look.color" => {
                 let theme = if name == "look.theme" { value.to_string() } else { self.get("look.theme").unwrap_or_default() };
                 let color = if name == "look.color" { value.to_string() } else { self.get("look.color").unwrap_or_default() };
@@ -230,12 +274,27 @@ impl Control {
                     true => (ours(&color, theme == "dark"), ours(&color, theme != "light")),
                     false => {
                         // one of the official schemes: there is only one of each
-                        if self.now[W].get_map(&format!("preset_color_schemes/{color}")).is_none() {
-                            return Err(format!("there is no color scheme {color}"));
-                        }
-                        (color.clone(), color)
+                        let key = color.strip_prefix("scheme:").unwrap_or(&color);
+                        (key.to_string(), key.to_string())
                     }
                 };
+                // A reference to a missing preset silently renders as black on white.
+                // Resolve both variants before touching the patch. Copy only missing
+                // definitions on selection; existing personal definitions always win.
+                let mut missing = Vec::new();
+                for scheme in [&day, &night] {
+                    let path = format!("preset_color_schemes/{scheme}");
+                    if !has_preset(&self.now[W], &path) {
+                        let preset = self.bundled.get_map(&path).ok_or_else(|| format!("there is no color scheme {scheme}"))?;
+                        missing.push((path, preset));
+                    }
+                    if day == night {
+                        break;
+                    }
+                }
+                for (path, preset) in missing {
+                    self.put(W, &path, preset);
+                }
                 self.put(W, "style/color_scheme", day);
                 self.put(W, "style/color_scheme_dark", night);
             }
@@ -440,16 +499,30 @@ impl Control {
     pub fn other_schemes(&self) -> Vec<(String, String)> {
         let all = self.now["weasel"].get_map("preset_color_schemes").unwrap_or_default();
         all.iter()
-            .filter(|(id, _)| !id.starts_with("ours_"))
-            .filter_map(|(id, s)| Some((id.to_string(), s.get("name").as_str()?.to_string())))
+            .filter(|(id, s)| s.as_map().is_some() && !COLORS.iter().any(|c| *id == ours(c, false) || *id == ours(c, true)))
+            .map(|(id, s)| {
+                let title = s.get("name");
+                let name = title.as_str().filter(|n| !n.is_empty() && *n != "default").unwrap_or(id);
+                (scheme_key(id), name.to_string())
+            })
             .collect()
+    }
+    /// The exact scheme id, including user names which coincide with quick colors.
+    pub fn active_scheme(&self, dark: bool) -> String {
+        let (day, night) = self.schemes();
+        if dark && !night.is_empty() { night } else { day }
+    }
+
+    pub fn has_quick_color(&self, color: &str, dark: bool) -> bool {
+        let path = format!("preset_color_schemes/{}", ours(color, dark));
+        has_preset(&self.now["weasel"], &path) || has_preset(&self.bundled, &path)
     }
     /// How the candidate window looks with the present settings. `other`: with these instead.
     pub fn style(&self, dark: bool, other: &[(&str, &str)]) -> UIStyle {
         let config = match other {
             [] => &self.now["weasel"],
             _ => {
-                let mut c = Control { ctx: self.ctx.clone(), files: BTreeMap::new(), now: self.now.clone(), waiting: None };
+                let mut c = Control { ctx: self.ctx.clone(), files: BTreeMap::new(), now: self.now.clone(), bundled: self.bundled.clone(), waiting: None };
                 other.iter().for_each(|(name, value)| _ = c.set(name, value));
                 return c.style(dark, &[]);
             }
@@ -469,6 +542,14 @@ const NONE: &str = "none";
 
 fn ours(color: &str, dark: bool) -> String {
     format!("ours_{color}_{}", if dark { "dark" } else { "light" })
+}
+fn has_preset(config: &Config, path: &str) -> bool {
+    // Config::is_map also accepts a missing node.
+    config.find(path).is_some_and(Item::is_map)
+}
+// The official Weasel also ships a scheme called "ink".
+fn scheme_key(id: &str) -> String {
+    if COLORS.contains(&id) || id.starts_with("scheme:") { format!("scheme:{id}") } else { id.to_string() }
 }
 fn key_name(key: &str) -> &'static str {
     match key {

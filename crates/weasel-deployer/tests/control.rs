@@ -76,6 +76,85 @@ fn schemas_that_are_not_there_are_not_in_the_way() {
 }
 
 #[test]
+fn upright_layout_keeps_the_column_direction_and_expansion_independent() {
+    let ctx = our_context("upright");
+    let initial = Control::open(&ctx);
+    assert!(!initial.is_on("look.ltr"));
+    assert!(!initial.is_on("look.expand"));
+    assert!(initial.is_on("look.expanded_horizontal"));
+
+    std::fs::write(ctx.dirs.shared.join("weasel.yaml"), r#"
+style:
+  horizontal: true
+  vertical_text: true
+  vertical_text_left_to_right: true
+  expand_on_page: true
+  expanded_horizontal: false
+"#).unwrap();
+    std::fs::write(ctx.dirs.shared.join("default.yaml"), "menu: {page_size: 10}\n").unwrap();
+    std::fs::write(ctx.dirs.user.join("weasel.custom.yaml"), "patch:\n  own/key: 7\n").unwrap();
+    let mut c = Control::open(&ctx);
+    assert_eq!(c.get("look.layout").as_deref(), Some("upright"));
+    assert!(c.is_on("look.ltr") && c.is_on("look.expand"));
+    assert!(!c.is_on("look.expanded_horizontal"));
+    assert_eq!(c.number("look.count"), 10);
+    c.set("look.layout", "upright").unwrap();
+    c.set("look.expand", "off").unwrap();
+    assert_eq!(c.waiting, Some(Effect::Look));
+    c.save();
+    let built = rime_config::build_config(&ctx.dirs, "weasel").unwrap();
+    assert_eq!(built.get_bool("style/horizontal"), Some(true));
+    assert_eq!(built.get_bool("style/vertical_text_left_to_right"), Some(true));
+    assert_eq!(built.get_bool("style/expand_on_page"), Some(false));
+    assert_eq!(built.get_bool("style/expanded_horizontal"), Some(false));
+    assert_eq!(built.get_int("own/key"), Some(7));
+
+    let mut c = Control::open(&ctx);
+    assert!(c.set("look.count", "2").is_err() && c.set("look.count", "11").is_err());
+    c.set("look.count", "10").unwrap();
+    c.set("look.ltr", "off").unwrap();
+    c.set("look.expanded_horizontal", "on").unwrap();
+    assert_eq!(c.waiting, Some(Effect::Engine));
+    c.save();
+    let c = Control::open(&ctx);
+    assert!(!c.style(false, &[]).vertical_text_left_to_right);
+    assert!(!c.is_on("look.expand") && c.is_on("look.expanded_horizontal"));
+    assert_eq!(rime_config::build_config(&ctx.dirs, "default").unwrap().get_int("menu/page_size"), Some(10));
+    clean_up(&ctx);
+}
+
+#[test]
+fn layout_overrides_agree_with_the_renderer_before_and_after_editing() {
+    use weasel_ipc::LayoutType;
+    let ctx = our_context("layout");
+    std::fs::write(ctx.dirs.shared.join("weasel.yaml"), r#"
+style:
+  horizontal: true
+  text_orientation: vertical
+  vertical_text_left_to_right: true
+  layout: {type: horizontal+fullscreen, spacing: 8}
+"#).unwrap();
+    let mut c = Control::open(&ctx);
+    assert_eq!(c.get("look.layout").as_deref(), Some("horizontal"));
+    for (name, layout) in [
+        ("upright", LayoutType::VerticalTextFullscreen),
+        ("vertical", LayoutType::VerticalFullscreen),
+        ("horizontal", LayoutType::HorizontalFullscreen),
+    ] {
+        assert_eq!(c.style(false, &[("look.layout", name)]).layout_type, layout);
+        c.set("look.layout", name).unwrap();
+        c.save();
+        let built = rime_config::build_config(&ctx.dirs, "weasel").unwrap();
+        assert_eq!(built.get_int("style/layout/spacing"), Some(8));
+        c = Control::open(&ctx);
+        assert_eq!(c.get("look.layout").as_deref(), Some(name));
+        assert_eq!(c.style(false, &[]).layout_type, layout);
+        assert!(c.is_on("look.ltr"));
+    }
+    clean_up(&ctx);
+}
+
+#[test]
 fn looks_differ_from_each_other() {
     let ctx = our_context("looks");
     let mut c = Control::open(&ctx);

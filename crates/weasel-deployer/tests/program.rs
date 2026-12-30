@@ -186,10 +186,11 @@ fn settings_from_the_command_line() {
     let r = run(&ctx, &mut levers, &["/set", "look.size", "20", "look.color", "teal"]);
     assert_eq!((r.code, r.calls), (0, vec!["deploy_config_file weasel.yaml config_version".to_string()]), "the look needs nothing else");
     assert_eq!(run(&ctx, &mut levers, &["/GET", "look.size"]).out, "20\n");
-    let r = run(&ctx, &mut levers, &["/set", "look.count", "7"]);
+    let r = run(&ctx, &mut levers, &["/set", "look.count", "10"]);
     assert_eq!((r.code, r.calls.len()), (0, 2));
+    assert_eq!(run(&ctx, &mut levers, &["/get", "look.count"]).out, "10\n");
     let r = run(&ctx, &mut levers, &["/set", "look.count", "70"]);
-    assert!(r.code == 1 && r.err.contains("3 to 9") && r.calls.is_empty(), "{}", r.err);
+    assert!(r.code == 1 && r.err.contains("3 to 10") && r.calls.is_empty(), "{}", r.err);
     let r = run(&ctx, &mut levers, &["/list"]);
     assert!(weasel_deployer::control::SETTINGS.iter().all(|s| r.out.contains(&format!("{} = ", s.name))));
     assert_eq!(run(&ctx, &mut levers, &["/set", "look.count"]).code, 2);
